@@ -1,0 +1,218 @@
+.model-install-backdrop {
+  position: fixed;
+  inset: 0;
+  /* Above the full-view monitor (z 1000) and the monitor's own pickers
+     (z 1200). Below the bin drag ghost (z 9999). */
+  z-index: 1400;
+  display: grid;
+  place-items: center;
+  padding: 1.25rem;
+  background: rgba(4, 6, 10, 0.72);
+  backdrop-filter: blur(4px);
+}
+
+.model-install-modal {
+  width: min(480px, 100%);
+  /* Short viewports (laptop + the full-view monitor) must still reach the
+     action buttons — the modal scrolls instead of overflowing off-screen. */
+  max-height: calc(100vh - 2.5rem);
+  overflow-y: auto;
+  border-radius: 14px;
+  border: 1px solid var(--line, #2a2f3a);
+  background: #12151c;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+  padding: 1.15rem 1.25rem 1.35rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.model-install-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.model-install-head h3 {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 650;
+  color: #f1ecff;
+}
+
+.model-install-close {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  line-height: 1;
+  font-size: 12px;
+  border-radius: 7px;
+  border: 1px solid var(--line, #2a2f3a);
+  background: transparent;
+  color: #a99fc0;
+  cursor: pointer;
+}
+
+.model-install-close:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #f1ecff;
+}
+
+.model-install-note {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: #8f86a8;
+}
+
+.model-install-sub {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #a99fc0;
+}
+
+.model-install-url {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  font-size: 11px;
+  color: #b9b0d0;
+}
+
+.model-install-url input {
+  background: rgba(0, 0, 0, 0.35);
+  color: #eae3fb;
+  border: 1px solid rgba(183, 106, 240, 0.35);
+  border-radius: 6px;
+  padding: 0.5rem 0.6rem;
+  font-size: 12px;
+  width: 100%;
+}
+
+.model-install-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.model-install-actions .btn {
+  border: 1px solid rgba(183, 106, 240, 0.4);
+  background: rgba(183, 106, 240, 0.14);
+  color: #f1ecff;
+  border-radius: 7px;
+  padding: 0.45rem 0.9rem;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.model-install-actions .btn:hover:not(:disabled) {
+  background: rgba(183, 106, 240, 0.26);
+}
+
+.model-install-actions .btn.primary {
+  background: rgba(183, 106, 240, 0.85);
+  border-color: rgba(183, 106, 240, 0.9);
+  color: #16091f;
+  font-weight: 600;
+}
+
+.model-install-actions .btn.danger {
+  background: rgba(255, 90, 70, 0.16);
+  border-color: rgba(255, 120, 100, 0.5);
+  color: #ffd2c8;
+}
+
+.model-install-actions .btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.model-install-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.model-install-progress .model-progress {
+  height: 8px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.model-install-progress .model-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #b76af0, #d8a6ff);
+  transition: width 0.2s ease;
+}
+
+/* Connecting has no byte total yet, so a 0% bar looks frozen. A sweeping
+   stripe signals "working" until the first Content-Length arrives. */
+.model-install-progress .model-progress.indeterminate .model-progress-fill {
+  width: 35% !important;
+  transition: none;
+  animation: model-progress-sweep 1.1s ease-in-out infinite;
+}
+
+@keyframes model-progress-sweep {
+  0% {
+    transform: translateX(-100%);
+  }
+
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.model-install-stats {
+  display: flex;
+  gap: 0.75rem;
+  font-size: 11px;
+  color: #8f86a8;
+  font-variant-numeric: tabular-nums;
+}
+
+.model-install-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: #cdbff0;
+}
+
+.model-install-msg {
+  font-size: 11px;
+  color: #a99fc0;
+  line-height: 1.4;
+}
+
+/* Passive "the model is already on disk" banner. Deliberately calm — no
+   progress bar, no primary action, so it reads as a status rather than an
+   invitation to download ~200 MB again. */
+.model-install-ready {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.6rem 0.75rem;
+  border-radius: 8px;
+  font-size: 12px;
+  color: #9be6b4;
+  background: rgba(60, 190, 110, 0.12);
+  border: 1px solid rgba(60, 190, 110, 0.38);
+}
+
+.model-install-ready-mark {
+  font-size: 14px;
+  line-height: 1;
+}
+
+.model-install-error {
+  font-size: 11.5px;
+  color: #ffb4a8;
+  background: rgba(255, 90, 70, 0.12);
+  border: 1px solid rgba(255, 120, 100, 0.35);
+  border-radius: 6px;
+  padding: 0.5rem 0.6rem;
+}

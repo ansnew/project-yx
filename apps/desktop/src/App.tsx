@@ -10,12 +10,17 @@ import { TopMenubar } from "./layout/TopMenubar";
 import { checkForAppUpdate } from "./update/checkUpdate";
 import { UpdateDialog } from "./update/UpdateDialog";
 import { ClipMonitor } from "./monitors/ClipMonitor";
-import { ProjectMonitor, type PreviewAspect, type PreviewMode } from "./monitors/ProjectMonitor";
+import {
+  ProjectMonitor,
+  type PreviewAspect,
+  type PreviewMode,
+} from "./monitors/ProjectMonitor";
 import { pointInElement } from "./monitors/monitorGeometry";
 import type { TextPresetParams } from "./monitors/TextPresets";
 import { EffectInspector } from "./effects/EffectInspector";
 import {
   EFFECT_CATALOG,
+  MAGIC_RENDER_KEYS,
   defaultParams,
   effectLabel,
   findMagicRemove,
@@ -26,6 +31,7 @@ import {
   previewVideoStyle,
   previewVolumeGain,
   regionStateAt,
+  touchesMagicRender,
   type FilterInstance,
   type MagicKeyframe,
   type MagicStroke,
@@ -91,7 +97,10 @@ function clipSpeed(clip: { speed?: number }): number {
  * pitch-filter preview rate. Export applies the same total tempo (atempo for
  * speed, asetrate+atempo for pitch), so the element must run at the product
  * or any speed ≠ 1 clip desyncs its own audio. */
-function audioPreviewRate(clip: { speed?: number; filters?: FilterInstance[] }): number {
+function audioPreviewRate(clip: {
+  speed?: number;
+  filters?: FilterInstance[];
+}): number {
   const pitch = previewPitchRate((clip.filters ?? []) as FilterInstance[]);
   return clipSpeed(clip) * Math.max(0.5, Math.min(2, pitch));
 }
@@ -184,6 +193,23 @@ function secondAudioAt(
   return null;
 }
 
+/** EVERY audio clip covering the playhead — all tracks, all clips, in track
+ * order. Mirrors the export mixer, which `amix`es every covering clip with a
+ * per-clip `adelay` (yx-media build_filter_complex), NOT one clip per track:
+ * the preview must stack the same sources or it is not WYSIWYG. */
+function allAudioHitsAt(timeline: Timeline | null, t: number): UnderPlayhead[] {
+  const out: UnderPlayhead[] = [];
+  if (!timeline) return out;
+  for (const track of timeline.tracks) {
+    if (track.kind !== "audio" || track.muted || track.hidden) continue;
+    for (const clip of track.clips) {
+      const end = clip.start + clipTimelineDuration(clip);
+      if (t >= clip.start && t < end) out.push({ track, clip });
+    }
+  }
+  return out;
+}
+
 const FILTERS = EFFECT_CATALOG.map((e) => ({
   id: e.id,
   label: e.label,
@@ -207,6 +233,35 @@ function isTextPath(path: string): boolean {
 function App() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const shadowVideoRef = useRef<HTMLVideoElement | null>(null);
+  /** Both monitor elements. `activeSlotRef` is the one on screen; the other
+   * preloads the next file so a cut does not clear the visible frame. */
+  const videoSlotsRef = useRef<[HTMLVideoElement | null, HTMLVideoElement | null]>([
+    null,
+    null,
+  ]);
+  const activeSlotRef = useRef(0);
+  const incomingLoadSrcRef = useRef("");
+  const incomingReadyRef = useRef<(() => void) | null>(null);
+  const handoffTimerRef = useRef(0);
+  const lastPreloadAtRef = useRef(0);
+  const rearmFrameClockRef = useRef<(() => void) | null>(null);
+  const preloadNextRef = useRef<() => void>(() => {});
+  const cutHandoffRef = useRef<{
+    loadIncoming: (
+      src: string,
+      clip: Clip,
+      shift: number,
+      onReady?: () => void,
+    ) => void;
+    promoteIf: (src: string) => boolean;
+    arm: (ms?: number) => void;
+    clear: () => void;
+  }>({
+    loadIncoming: () => {},
+    promoteIf: () => false,
+    arm: () => {},
+    clear: () => {},
+  });
   const monitorImageRef = useRef<HTMLImageElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audio2Ref = useRef<HTMLAudioElement | null>(null);
@@ -224,6 +279,24 @@ function App() {
   const videoUnderRef = useRef<UnderPlayhead | null>(null);
   const audioUnderRef = useRef<UnderPlayhead | null>(null);
   const audioUnder2Ref = useRef<UnderPlayhead | null>(null);
+  /** Audio elements for every covering clip beyond the two built-in slots
+   * (A-track `audioRef` + overdub `audio2Ref`). The old 2-slot design went
+   * silent the moment a third source covered the playhead — "video with its
+   * own audio + voiceover + background music" — while the export amixes all
+   * of them. Keyed by clip id so an element sticks to its media across
+   * seeks; created on demand, paused when their clip stops covering. */
+  const extraAudioPoolRef = useRef<Map<string, HTMLAudioElement>>(new Map());
+
+  const bindVideoSlot = useCallback((index: 0 | 1, el: HTMLVideoElement | null) => {
+    videoSlotsRef.current[index] = el;
+    const active = activeSlotRef.current;
+    videoRef.current = videoSlotsRef.current[active] ?? null;
+    shadowVideoRef.current = videoSlotsRef.current[active === 0 ? 1 : 0] ?? null;
+    if (el) el.dataset.live = index === active ? "1" : "0";
+  }, []);
+  /** Covering-clip info for the pool (clip filters → volume/fade), kept in
+   * lockstep by syncAudioExtras. */
+  const audioExtrasRef = useRef<Map<string, UnderPlayhead>>(new Map());
   const videoStackRef = useRef<UnderPlayhead[]>([]);
   const cropToolRef = useRef(false);
   const selectedClipIdRef = useRef<string | null>(null);
@@ -254,16 +327,21 @@ function App() {
    * changes (boundary crossings), never per playback tick. The live position
    * lives in playheadRef + the playback clock; time displays subscribe there. */
   const [videoStack, setVideoStack] = useState<UnderPlayhead[]>([]);
-  const [audioUnderPlayhead, setAudioUnderPlayhead] = useState<UnderPlayhead | null>(null);
-  const [audioUnderPlayhead2, setAudioUnderPlayhead2] = useState<UnderPlayhead | null>(null);
+  const [audioUnderPlayhead, setAudioUnderPlayhead] =
+    useState<UnderPlayhead | null>(null);
+  const [audioUnderPlayhead2, setAudioUnderPlayhead2] =
+    useState<UnderPlayhead | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
-  const [previewAspect, setPreviewAspect] = useState<PreviewAspect>("landscape");
+  const [previewAspect, setPreviewAspect] =
+    useState<PreviewAspect>("landscape");
   const [exportOpen, setExportOpen] = useState(false);
   const [updateOpen, setUpdateOpen] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   /** OS file drag hovering the Project Monitor frame (routed drop target). */
   const [monitorFileDrop, setMonitorFileDrop] = useState(false);
-  const [monitorFileDropLabel, setMonitorFileDropLabel] = useState<string | null>(null);
+  const [monitorFileDropLabel, setMonitorFileDropLabel] = useState<
+    string | null
+  >(null);
   const monitorFrameRef = useRef<HTMLDivElement | null>(null);
   const monitorDropPathsRef = useRef<string[] | null>(null);
   const [exportProgress, setExportProgress] = useState(0);
@@ -272,13 +350,21 @@ function App() {
   const [magicTool, setMagicTool] = useState(false);
   const magicToolRef = useRef(magicTool);
   magicToolRef.current = magicTool;
-  const [magicBusy, setMagicBusy] = useState<{ phase: string; percent: number } | null>(null);
+  const [magicBusy, setMagicBusy] = useState<{
+    phase: string;
+    percent: number;
+  } | null>(null);
   const [magicStatus, setMagicStatus] = useState<string | null>(null);
   /** Panel values before the filter exists (first stroke creates it). */
-  const [magicDraft, setMagicDraft] = useState<Record<string, unknown> | null>(null);
+  const [magicDraft, setMagicDraft] = useState<Record<string, unknown> | null>(
+    null,
+  );
   /* --- Blur Region + BG Key tools --- */
   const [blurTool, setBlurTool] = useState(false);
-  const [blurBusy, setBlurBusy] = useState<{ phase: string; percent: number } | null>(null);
+  const [blurBusy, setBlurBusy] = useState<{
+    phase: string;
+    percent: number;
+  } | null>(null);
   const [blurStatus, setBlurStatus] = useState<string | null>(null);
   const [keyTool, setKeyTool] = useState<KeyToolMode | null>(null);
   const magicDraftRef = useRef<Record<string, unknown> | null>(null);
@@ -293,6 +379,14 @@ function App() {
   /** Last Magic Remove failure, shown in the floating window for a few
    * seconds — failures must never be silent. */
   const [magicError, setMagicError] = useState<string | null>(null);
+  /** True while an Advanced tweak is queued to be re-applied automatically. */
+  const [magicApplying, setMagicApplying] = useState(false);
+  const magicBusyRef = useRef(false);
+  magicBusyRef.current = !!magicBusy;
+  /** Auto-apply scheduler: keys changed since the last render, and the
+   * debounce that turns a slider drag into exactly one re-render. */
+  const magicReapplyTimerRef = useRef(0);
+  const magicReapplyKeysRef = useRef<Set<string>>(new Set());
   const [snapOn, setSnapOn] = useState(true);
   const snapOnRef = useRef(true);
   useEffect(() => {
@@ -301,8 +395,10 @@ function App() {
   const [monitorVolume, setMonitorVolume] = useState(1);
   const [monitorMuted, setMonitorMuted] = useState(false);
   const [clipMonitorOpen, setClipMonitorOpen] = useState(true);
-  const [advancedAudio, setAdvancedAudio] = useState<AdvancedAudioTarget | null>(null);
-  const [advancedVideo, setAdvancedVideo] = useState<AdvancedVideoTarget | null>(null);
+  const [advancedAudio, setAdvancedAudio] =
+    useState<AdvancedAudioTarget | null>(null);
+  const [advancedVideo, setAdvancedVideo] =
+    useState<AdvancedVideoTarget | null>(null);
 
   // Refs used inside event handlers / animation loops are synced in effects,
   // never during render (safe under concurrent rendering).
@@ -320,10 +416,12 @@ function App() {
     return next;
   }
 
-
-  const autoPipDoneRef = useRef<Set<string>>(new Set()); useEffect(() => {
+  const autoPipDoneRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
     if (!timeline) return;
-    const videoTracks = timeline.tracks.filter((t) => t.kind === "video" && !t.hidden);
+    const videoTracks = timeline.tracks.filter(
+      (t) => t.kind === "video" && !t.hidden,
+    );
     const targets: string[] = [];
     videoTracks.forEach((track, vi) => {
       for (const clip of track.clips) {
@@ -363,7 +461,9 @@ function App() {
         if (!updated) continue;
         autoPipDoneRef.current.add(clipId);
         setTimeline(normalizeTimeline(updated));
-        setStatus("Overlay image sized to fit — drag it in the monitor to position");
+        setStatus(
+          "Overlay image sized to fit — drag it in the monitor to position",
+        );
       }
     })();
   }, [timeline]);
@@ -387,7 +487,9 @@ function App() {
     const next = normalizeTimeline(info.timeline);
     recordEngine(next);
     setTimeline(next);
-    setStatus(`Ready · ${info.policy.tier} tier · ${info.policy.proxy.height}p proxy`);
+    setStatus(
+      `Ready · ${info.policy.tier} tier · ${info.policy.proxy.height}p proxy`,
+    );
   }, []);
 
   useEffect(() => {
@@ -408,24 +510,45 @@ function App() {
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
-    void listen<{ percent: number; phase: string }>("magic-progress", (event) => {
-      const { percent, phase } = event.payload;
-      if (phase === "done") {
-        setMagicBusy(null);
-        setStatus("✨ Magic Remove finished — the monitor now previews the cleaned video.");
-        return;
-      }
-      setMagicBusy({ phase, percent });
-      // Mirror progress into the status bar (throttled) so it stays visible
-      // even when the Magic Remove panel is closed.
-      const now = Date.now();
-      if (now - magicStatusTickRef.current > 700) {
-        magicStatusTickRef.current = now;
-        setStatus(
-          `✨ Magic Remove ${phase === "tracking" ? "tracking mask" : "rebuilding background"}… ${Math.round(percent * 100)}%`,
-        );
-      }
-    }).then((fn) => {
+    // The backend announces engine degradation through `detail` (e.g. "AI
+    // model not installed — rendered with the built-in engine", emitted once
+    // at 0% before the first frame). Dropping it made an AI-labelled render
+    // indistinguishable from a real AI render — the exact "AI remove and CPU
+    // remove are the same" report. Keep the last non-empty notice and repeat
+    // it on every throttled progress line until the job finishes.
+    let notice = "";
+    void listen<{ percent: number; phase: string; detail?: string }>(
+      "magic-progress",
+      (event) => {
+        const { percent, phase, detail } = event.payload;
+        if (detail) {
+          notice = detail;
+        } else if (percent === 0) {
+          // A new job opened with no degradation — clear any stale notice.
+          notice = "";
+        }
+        if (phase === "done") {
+          setMagicBusy(null);
+          setStatus(
+            notice
+              ? `✨ Magic Remove finished — ${notice}`
+              : "✨ Magic Remove finished — the monitor now previews the cleaned video.",
+          );
+          notice = "";
+          return;
+        }
+        setMagicBusy({ phase, percent });
+        // Mirror progress into the status bar (throttled) so it stays visible
+        // even when the Magic Remove panel is closed.
+        const now = Date.now();
+        if (now - magicStatusTickRef.current > 700) {
+          magicStatusTickRef.current = now;
+          setStatus(
+            `✨ Magic Remove ${phase === "tracking" ? "tracking mask" : "rebuilding background"}… ${Math.round(percent * 100)}%${notice ? ` — ${notice}` : ""}`,
+          );
+        }
+      },
+    ).then((fn) => {
       unlisten = fn;
     });
     return () => {
@@ -436,14 +559,17 @@ function App() {
   // Blur tool auto-track progress (own event so the Magic panel stays quiet).
   useEffect(() => {
     let unlisten: (() => void) | undefined;
-    void listen<{ percent: number; phase: string }>("blur-progress", (event) => {
-      const { percent, phase } = event.payload;
-      if (phase === "done") {
-        setBlurBusy(null);
-        return;
-      }
-      setBlurBusy({ phase, percent });
-    }).then((fn) => {
+    void listen<{ percent: number; phase: string }>(
+      "blur-progress",
+      (event) => {
+        const { percent, phase } = event.payload;
+        if (phase === "done") {
+          setBlurBusy(null);
+          return;
+        }
+        setBlurBusy({ phase, percent });
+      },
+    ).then((fn) => {
       unlisten = fn;
     });
     return () => {
@@ -455,15 +581,21 @@ function App() {
   // playback gets smoother without any user action.
   useEffect(() => {
     let unlisten: (() => void) | undefined;
-    void listen<{ sourcePath: string; proxyPath: string }>("proxy-ready", (event) => {
-      const { sourcePath, proxyPath } = event.payload;
-      void engineEdit<Timeline>("swap_timeline_media", { sourcePath, proxyPath }).then((next) => {
-        if (next) {
-          setTimeline(normalizeTimeline(next));
-          setStatus("Proxy ready — preview now plays the proxy file");
-        }
-      });
-    }).then((fn) => {
+    void listen<{ sourcePath: string; proxyPath: string }>(
+      "proxy-ready",
+      (event) => {
+        const { sourcePath, proxyPath } = event.payload;
+        void engineEdit<Timeline>("swap_timeline_media", {
+          sourcePath,
+          proxyPath,
+        }).then((next) => {
+          if (next) {
+            setTimeline(normalizeTimeline(next));
+            setStatus("Proxy ready — preview now plays the proxy file");
+          }
+        });
+      },
+    ).then((fn) => {
       unlisten = fn;
     });
     return () => {
@@ -540,7 +672,12 @@ function App() {
       : audioUnderPlayhead
         ? "audio"
         : "empty";
-  }, [selectedClipId, videoUnderPlayhead, audioUnderPlayhead, audioUnderPlayhead2]);
+  }, [
+    selectedClipId,
+    videoUnderPlayhead,
+    audioUnderPlayhead,
+    audioUnderPlayhead2,
+  ]);
 
   const previewMode: PreviewMode = videoUnderPlayhead
     ? "video"
@@ -558,7 +695,10 @@ function App() {
         // edited against the real content.
         if (!magicTool) {
           const rp = magicResultReady(
-            (findMagicRemove(clip.filters)?.params ?? null) as Record<string, unknown> | null,
+            (findMagicRemove(clip.filters)?.params ?? null) as Record<
+              string,
+              unknown
+            > | null,
             clip,
           );
           if (rp) return rp;
@@ -567,7 +707,8 @@ function App() {
       }
       return null;
     }
-    if (previewMode === "audio") return audioUnderPlayhead?.clip.media_path ?? null;
+    if (previewMode === "audio")
+      return audioUnderPlayhead?.clip.media_path ?? null;
     return null;
   }, [previewMode, videoUnderPlayhead, audioUnderPlayhead, magicTool]);
 
@@ -583,8 +724,10 @@ function App() {
     const out: { clip: Clip; src: string; isImage: boolean }[] = [];
     for (const { clip } of videoStack.slice(1)) {
       // Magic Remove overlay layers preview through their sidecar too.
-      const params = (findMagicRemove(clip.filters)?.params ??
-        null) as Record<string, unknown> | null;
+      const params = (findMagicRemove(clip.filters)?.params ?? null) as Record<
+        string,
+        unknown
+      > | null;
       const rp = magicResultReady(params, clip);
       const path = rp ?? clip.media_path;
       // Scoped sidecar: remap the layer's in/out into sidecar time so the
@@ -592,7 +735,11 @@ function App() {
       const shift = rp ? magicScopeShift(params) : 0;
       const view =
         shift > 0
-          ? { ...clip, in_point: clip.in_point - shift, out_point: clip.out_point - shift }
+          ? {
+              ...clip,
+              in_point: clip.in_point - shift,
+              out_point: clip.out_point - shift,
+            }
           : clip;
       let src: string | null = null;
       try {
@@ -666,7 +813,8 @@ function App() {
       if (video && !video.paused) video.pause();
     }
 
-    const wantAudioSrc = timelineAudioSrc ?? (previewMode === "audio" ? previewSrc : null);
+    const wantAudioSrc =
+      timelineAudioSrc ?? (previewMode === "audio" ? previewSrc : null);
     const audio2 = audio2Ref.current;
     const wantAudio2Src = timelineAudio2Src;
     const syncAudio2 = () => {
@@ -685,16 +833,10 @@ function App() {
         audio2.load();
       }
       setMediaRate(audio2, audioPreviewRate(hit.clip));
-      const want = Math.max(
-        hit.clip.in_point,
-        Math.min(
-          hit.clip.in_point +
-            (playheadRef.current - hit.clip.start) * clipSpeed(hit.clip),
-          hit.clip.out_point - 0.01,
-        ),
-      );
+      const want = mediaTimeForClip(hit.clip, playheadRef.current);
       try {
-        if (Math.abs(audio2.currentTime - want) > 0.15) audio2.currentTime = want;
+        if (Math.abs(audio2.currentTime - want) > 0.15)
+          audio2.currentTime = want;
       } catch {
         /* metadata not ready yet */
       }
@@ -708,14 +850,7 @@ function App() {
       if (!audio || !audioHit || !wantAudioSrc) return;
       const t = playheadRef.current;
       setMediaRate(audio, audioPreviewRate(audioHit.clip));
-      audio.currentTime = Math.max(
-        audioHit.clip.in_point,
-        Math.min(
-          audioHit.clip.in_point +
-            (t - audioHit.clip.start) * clipSpeed(audioHit.clip),
-          audioHit.clip.out_point - 0.01,
-        ),
-      );
+      audio.currentTime = mediaTimeForClip(audioHit.clip, t);
     };
 
     syncAudio2();
@@ -736,17 +871,62 @@ function App() {
     }
 
     if (needVideoLoad && previewMode === "video" && previewSrc && video) {
+      const playingNow = shouldResume || playingRef.current;
+      const hitNow = timelineRef.current
+        ? clipAtPlayhead(timelineRef.current, playheadRef.current, "video")
+        : videoUnderRef.current;
+      // While playback is running, decode the next file into the hidden
+      // element. Assigning src on the visible element drops its last frame.
+      if (playingNow && hitNow && shadowVideoRef.current && !isImagePath(hitNow.clip.media_path)) {
+        const target = previewTarget(hitNow.clip);
+        const shift = target.path === previewPath ? target.shift : 0;
+        let cancelled = false;
+        cutHandoffRef.current.loadIncoming(previewSrc, hitNow.clip, shift, () => {
+          if (cancelled) return;
+          if (!cutHandoffRef.current.promoteIf(previewSrc)) return;
+          const live = videoRef.current;
+          if (!live) return;
+          setElementRate(live, clipVideoRate(hitNow.clip));
+          syncAudioLocal();
+          syncAudio2();
+          if (shouldResume || playingRef.current) {
+            rearmFrameClockRef.current?.();
+            void live
+              .play()
+              .then(() => {
+                setPlaying(true);
+                rearmFrameClockRef.current?.();
+              })
+              .catch((err: unknown) => {
+                if ((err as { name?: string } | null)?.name === "AbortError") return;
+                setPlaying(false);
+              });
+            if (wantAudioSrc && audio) {
+              void audio.play().catch(() => undefined);
+            }
+          }
+          const tlNow = timelineRef.current;
+          if (tlNow && playingRef.current) syncPlaybackAudio(tlNow, playheadRef.current);
+          cutHandoffRef.current.clear();
+        });
+        return () => {
+          cancelled = true;
+        };
+      }
       video.src = previewSrc;
       video.muted = true;
       video.load();
       const onMeta = () => {
         const ph = playheadRef.current;
         const tl = timelineRef.current;
-        const hit = tl ? clipAtPlayhead(tl, ph, "video") : videoUnderRef.current;
+        const hit = tl
+          ? clipAtPlayhead(tl, ph, "video")
+          : videoUnderRef.current;
         if (hit) {
           const target = previewTarget(hit.clip);
           video.currentTime =
-            mediaTimeForClip(hit.clip, ph) - (target.path === previewPath ? target.shift : 0);
+            mediaTimeForClip(hit.clip, ph) -
+            (target.path === previewPath ? target.shift : 0);
           // Re-latch the rate: the media load algorithm resets playbackRate
           // from defaultPlaybackRate on every src swap, and this handler can
           // play() before ensureVideoPlaying repairs it (the two race).
@@ -761,7 +941,8 @@ function App() {
             .catch((err: unknown) => {
               // An interrupted play() request (a boundary paused the element
               // again) must never tear down the whole playback session.
-              if ((err as { name?: string } | null)?.name === "AbortError") return;
+              if ((err as { name?: string } | null)?.name === "AbortError")
+                return;
               setPlaying(false);
             });
           if (wantAudioSrc && audio) {
@@ -778,11 +959,14 @@ function App() {
       if (previewMode === "video" && video) {
         const ph = playheadRef.current;
         const tl = timelineRef.current;
-        const hit = tl ? clipAtPlayhead(tl, ph, "video") : videoUnderRef.current;
+        const hit = tl
+          ? clipAtPlayhead(tl, ph, "video")
+          : videoUnderRef.current;
         if (hit) {
           const target = previewTarget(hit.clip);
           const want =
-            mediaTimeForClip(hit.clip, ph) - (target.path === previewPath ? target.shift : 0);
+            mediaTimeForClip(hit.clip, ph) -
+            (target.path === previewPath ? target.shift : 0);
           if (Math.abs(video.currentTime - want) > 0.05) {
             video.currentTime = want;
           }
@@ -797,7 +981,8 @@ function App() {
             .catch((err: unknown) => {
               // An interrupted play() request (a boundary paused the element
               // again) must never tear down the whole playback session.
-              if ((err as { name?: string } | null)?.name === "AbortError") return;
+              if ((err as { name?: string } | null)?.name === "AbortError")
+                return;
               setPlaying(false);
             });
           if (wantAudioSrc && audio && audio.paused) {
@@ -817,7 +1002,8 @@ function App() {
             .play()
             .then(() => setPlaying(true))
             .catch((err: unknown) => {
-              if ((err as { name?: string } | null)?.name === "AbortError") return;
+              if ((err as { name?: string } | null)?.name === "AbortError")
+                return;
               setPlaying(false);
             });
         }
@@ -833,7 +1019,8 @@ function App() {
             .play()
             .then(() => setPlaying(true))
             .catch((err: unknown) => {
-              if ((err as { name?: string } | null)?.name === "AbortError") return;
+              if ((err as { name?: string } | null)?.name === "AbortError")
+                return;
               setPlaying(false);
             });
         }
@@ -841,7 +1028,14 @@ function App() {
       audio.addEventListener("loadedmetadata", onMeta, { once: true });
       return () => audio.removeEventListener("loadedmetadata", onMeta);
     }
-  }, [previewSrc, previewPath, timelineAudioSrc, timelineAudio2Src, previewMode, audioUnderPlayhead2]);
+  }, [
+    previewSrc,
+    previewPath,
+    timelineAudioSrc,
+    timelineAudio2Src,
+    previewMode,
+    audioUnderPlayhead2,
+  ]);
 
   /** Re-detect which clips cover the playhead. Runs on every seek frame and
    * playback tick, but only touches React state when the covering set actually
@@ -918,7 +1112,6 @@ function App() {
   useEffect(() => {
     updateUnderPlayhead(playheadRef.current);
   }, [timeline, updateUnderPlayhead]);
-
 
   /** Master playback clock — ONE self-sufficient loop (see the tick below).
    *
@@ -1013,25 +1206,24 @@ function App() {
         mode !== "video" || Math.abs(active.playbackRate - speed) < 0.02;
       const correctAudio = (mode === "audio" || fromFrameClock) && videoRateOk;
       if (audio2 && audioHit2) {
-        const speed2 = clipSpeed(audioHit2.clip);
-        const want2 =
-          audioHit2.clip.in_point +
-          (timelineTime - audioHit2.clip.start) * speed2;
-        const clamped2 = Math.max(
-          audioHit2.clip.in_point,
-          Math.min(want2, audioHit2.clip.out_point - 0.01),
-        );
+        const want2 = mediaTimeForClip(audioHit2.clip, timelineTime);
         if (audio2.getAttribute("src")) {
           setMediaRate(audio2, audioPreviewRate(audioHit2.clip));
           if (audio2.paused) {
             if (playingRef.current) void audio2.play().catch(() => undefined);
           } else if (
             correctAudio &&
-            Math.abs(audio2.currentTime - clamped2) > 0.12
+            Math.abs(audio2.currentTime - want2) > 0.12
           ) {
-            audio2.currentTime = clamped2;
+            audio2.currentTime = want2;
           }
         }
+      }
+      // Extras layer (3rd+ simultaneous clips) follows the same clock with
+      // the same stale-clock guard as the overdub element above — correcting
+      // against a wrong video clock would seek-storm them too.
+      if (correctAudio) {
+        syncAudioExtras(tl, timelineTime, 0.12);
       }
       if (audio && audioHit && !audio.paused) {
         const speed = clipSpeed(audioHit.clip);
@@ -1041,13 +1233,9 @@ function App() {
         // (rate ≠ 1 shifts it) — drift correction only makes sense at pure
         // speed, matching the old pitch-preview exemption.
         if (correctAudio && Math.abs(rate - speed) < 0.02) {
-          const want =
-            audioHit.clip.in_point + (timelineTime - audioHit.clip.start) * speed;
+          const want = mediaTimeForClip(audioHit.clip, timelineTime);
           if (Math.abs(audio.currentTime - want) > 0.12) {
-            audio.currentTime = Math.max(
-              audioHit.clip.in_point,
-              Math.min(want, audioHit.clip.out_point - 0.01),
-            );
+            audio.currentTime = want;
           }
         }
       } else if (mode === "video" && audio && !audioHit && !audio.paused) {
@@ -1096,7 +1284,8 @@ function App() {
             // re-latched when the neighbour has a different speed (this branch
             // never touched it: the whole next clip ran at the previous rate
             // while advance() mapped with the new speed).
-            if (mode === "video") setElementRate(active, clipVideoRate(next.clip));
+            if (mode === "video")
+              setElementRate(active, clipVideoRate(next.clip));
             if (active.ended) {
               // The file ended exactly at the boundary: restart into the
               // next clip's source range.
@@ -1109,9 +1298,14 @@ function App() {
             }
             commitPlayhead(Math.max(next.clip.start, timelineTime), false);
             return;
-          } else if (isSameMedia && isContiguousTimeline && !next.clip.reverse) {
+          } else if (
+            isSameMedia &&
+            isContiguousTimeline &&
+            !next.clip.reverse
+          ) {
             // Same media, in_point jumped: seek within the loaded file.
-            if (mode === "video") setElementRate(active, clipVideoRate(next.clip));
+            if (mode === "video")
+              setElementRate(active, clipVideoRate(next.clip));
             try {
               active.currentTime = next.clip.in_point - nextTarget.shift;
             } catch {
@@ -1123,16 +1317,27 @@ function App() {
             commitPlayhead(next.clip.start, false);
             return;
           } else if (isContiguousTimeline) {
-            // Cut to different media
+            // Cut to different media (or a reverse neighbour). Hold the
+            // outgoing frame and reveal a preloaded element instead of
+            // clearing src on the visible one — that clear is the black flash.
             resumePlayRef.current = playingRef.current;
-            transitioningRef.current = true;
+            const nextSrc = convertFileSrcSafe(nextTarget.path);
+            const sameSrc = !!nextSrc && active.getAttribute("src") === nextSrc;
+            const holdFrame =
+              !sameSrc && !isImagePath(next.clip.media_path) && !!nextSrc;
+            if (holdFrame) {
+              cutHandoffRef.current.arm(400);
+            } else {
+              transitioningRef.current = true;
+              window.setTimeout(() => {
+                transitioningRef.current = false;
+              }, 50);
+            }
             active.pause();
             audioRef.current?.pause();
             audio2Ref.current?.pause();
+            for (const el of extraAudioPoolRef.current.values()) el.pause();
             commitPlayhead(next.clip.start, true);
-            window.setTimeout(() => {
-              transitioningRef.current = false;
-            }, 50);
             return;
           }
         }
@@ -1150,6 +1355,9 @@ function App() {
           ? secondAudioAt(tl, clipEnd, audioCovered?.clip.id ?? null)
           : null;
         if (!audio2Covered) audio2Ref.current?.pause();
+        // Extras: keep the ones whose clips still cover the boundary rolling,
+        // silence the rest — same contract as the two built-in slots.
+        syncAudioExtras(tl, clipEnd);
         window.setTimeout(() => {
           transitioningRef.current = false;
         }, 50);
@@ -1188,6 +1396,7 @@ function App() {
       // own the media while their windows are open.
       if (reverseRafRef.current) return;
       if (transitioningRef.current) return;
+      preloadNextRef.current();
       const tl = timelineRef.current;
       if (!tl) return;
 
@@ -1236,6 +1445,7 @@ function App() {
         videoRef.current?.pause();
         audioRef.current?.pause();
         audio2Ref.current?.pause();
+        for (const el of extraAudioPoolRef.current.values()) el.pause();
         return;
       }
 
@@ -1272,6 +1482,7 @@ function App() {
       v.requestVideoFrameCallback(step);
     };
     armFrameClock();
+    rearmFrameClockRef.current = armFrameClock;
 
     // After a mid-playback source swap (cut to different media) the old
     // chain dies with the element's source; restart it when frames flow.
@@ -1292,17 +1503,25 @@ function App() {
   useEffect(() => {
     const video = videoRef.current;
     const audio = audioRef.current;
-    const active = previewMode === "video" ? video : previewMode === "audio" ? audio : null;
+    const active =
+      previewMode === "video" ? video : previewMode === "audio" ? audio : null;
     if (!active) return;
 
     const isActiveElement = (ev: Event) =>
       ev.target ===
-      (previewModeRef.current === "video" ? videoRef.current : audioRef.current);
+      (previewModeRef.current === "video"
+        ? videoRef.current
+        : audioRef.current);
 
     const onPlay = (ev: Event) => {
       if (!isActiveElement(ev)) return;
       setPlaying(true);
-      if (previewMode === "video" && audio && timelineAudioSrc && audio.paused) {
+      if (
+        previewMode === "video" &&
+        audio &&
+        timelineAudioSrc &&
+        audio.paused
+      ) {
         void audio.play().catch(() => undefined);
       }
     };
@@ -1447,7 +1666,10 @@ function App() {
       if (placed) {
         cursor = placed.start + clipTimelineDuration(placed);
         setSelectedClipId(placed.id);
-        if (overVideo && !(placed.filters ?? []).some((f) => f.kind === "transform")) {
+        if (
+          overVideo &&
+          !(placed.filters ?? []).some((f) => f.kind === "transform")
+        ) {
           const withTf = await engineEdit<Timeline>("add_filter", {
             clipId: placed.id,
             kind: "transform",
@@ -1466,10 +1688,14 @@ function App() {
   }
 
   /** Turn a dropped text file into a Text (drawtext) filter on the clip under
-   * the playhead, preserving any existing text styling. */  async function dropTextOnMonitor(path: string) {
+   * the playhead, preserving any existing text styling. */ async function dropTextOnMonitor(
+    path: string,
+  ) {
     const clip = videoUnderRef.current?.clip;
     if (!clip) {
-      setStatus("Park the playhead on a clip, then drop the text file to add a title");
+      setStatus(
+        "Park the playhead on a clip, then drop the text file to add a title",
+      );
       return;
     }
     let content: string;
@@ -1520,7 +1746,11 @@ function App() {
     if (!updated) return;
     setTimeline(normalizeTimeline(updated));
     setSelectedClipId(clip.id);
-    setStatus(existing ? `Title updated from ${fileName(path)}` : `Added title from ${fileName(path)}`);
+    setStatus(
+      existing
+        ? `Title updated from ${fileName(path)}`
+        : `Added title from ${fileName(path)}`,
+    );
   }
 
   /** Images from the project bin for the monitor's image picker — deduped
@@ -1560,7 +1790,9 @@ function App() {
       (t) =>
         t.kind === "video" &&
         !t.hidden &&
-        t.clips.some((c) => ph >= c.start && ph < c.start + clipTimelineDuration(c)),
+        t.clips.some(
+          (c) => ph >= c.start && ph < c.start + clipTimelineDuration(c),
+        ),
     );
   }
 
@@ -1575,11 +1807,14 @@ function App() {
       .flatMap((t) => t.clips);
     if (clips.length === 0) return null;
     const ph = playheadRef.current;
-    const nearest = clips.reduce((best, c) => {
-      const end = c.start + clipTimelineDuration(c);
-      const dist = ph < c.start ? c.start - ph : ph > end ? ph - end : 0;
-      return dist < best.dist ? { c, dist } : best;
-    }, { c: clips[0], dist: Number.MAX_VALUE }).c;
+    const nearest = clips.reduce(
+      (best, c) => {
+        const end = c.start + clipTimelineDuration(c);
+        const dist = ph < c.start ? c.start - ph : ph > end ? ph - end : 0;
+        return dist < best.dist ? { c, dist } : best;
+      },
+      { c: clips[0], dist: Number.MAX_VALUE },
+    ).c;
     const end = nearest.start + clipTimelineDuration(nearest);
     return Math.max(nearest.start, Math.min(ph, end - 0.1));
   }
@@ -1594,8 +1829,8 @@ function App() {
         filters: [{ name: "Images", extensions: [...IMAGE_EXTENSIONS] }],
       });
       if (!selected) return;
-      const paths = (Array.isArray(selected) ? selected : [selected]).filter((p) =>
-        isImagePath(p),
+      const paths = (Array.isArray(selected) ? selected : [selected]).filter(
+        (p) => isImagePath(p),
       );
       if (paths.length === 0) {
         setStatus("No image files selected");
@@ -1619,8 +1854,14 @@ function App() {
             name: "Video",
             extensions: ["mp4", "mov", "mkv", "webm", "avi", "m4v"],
           },
-          { name: "Audio", extensions: ["mp3", "wav", "aac", "m4a", "flac", "ogg"] },
-          { name: "Images", extensions: ["png", "jpg", "jpeg", "webp", "bmp", "gif"] },
+          {
+            name: "Audio",
+            extensions: ["mp3", "wav", "aac", "m4a", "flac", "ogg"],
+          },
+          {
+            name: "Images",
+            extensions: ["png", "jpg", "jpeg", "webp", "bmp", "gif"],
+          },
         ],
       });
       if (!selected) return;
@@ -1651,13 +1892,17 @@ function App() {
     const monitorDropLabel = (paths: string[]): string | null => {
       const hasImg = paths.some((p) => isImagePath(p));
       const hasTxt = paths.some((p) => isTextPath(p));
-      if (hasImg && hasTxt) return "Drop images & text — images place at the playhead, text becomes a title";
+      if (hasImg && hasTxt)
+        return "Drop images & text — images place at the playhead, text becomes a title";
       if (hasImg) return "Drop to place images on the timeline at the playhead";
       if (hasTxt) return "Drop to add a title from the text file";
       return null;
     };
 
-    const updateHover = (paths: string[] | null, pos: { x: number; y: number } | null) => {
+    const updateHover = (
+      paths: string[] | null,
+      pos: { x: number; y: number } | null,
+    ) => {
       if (!paths || !pos) {
         setMonitorFileDrop(false);
         setMonitorFileDropLabel(null);
@@ -1665,7 +1910,8 @@ function App() {
         return;
       }
       const label = monitorDropLabel(paths);
-      const overMonitor = !!label && pointInElement(pos.x, pos.y, monitorFrameRef.current);
+      const overMonitor =
+        !!label && pointInElement(pos.x, pos.y, monitorFrameRef.current);
       setMonitorFileDrop(overMonitor);
       setMonitorFileDropLabel(label);
       setDragOver(!overMonitor);
@@ -1676,9 +1922,15 @@ function App() {
         const { type } = event.payload;
         if (type === "enter") {
           monitorDropPathsRef.current = [...event.payload.paths];
-          updateHover(monitorDropPathsRef.current, dragEventToClient(event.payload.position));
+          updateHover(
+            monitorDropPathsRef.current,
+            dragEventToClient(event.payload.position),
+          );
         } else if (type === "over") {
-          updateHover(monitorDropPathsRef.current, dragEventToClient(event.payload.position));
+          updateHover(
+            monitorDropPathsRef.current,
+            dragEventToClient(event.payload.position),
+          );
         } else if (type === "leave") {
           monitorDropPathsRef.current = null;
           updateHover(null, null);
@@ -1686,7 +1938,8 @@ function App() {
           const paths = event.payload.paths;
           const pos = dragEventToClient(event.payload.position);
           const overMonitor =
-            !!monitorDropLabel(paths) && pointInElement(pos.x, pos.y, monitorFrameRef.current);
+            !!monitorDropLabel(paths) &&
+            pointInElement(pos.x, pos.y, monitorFrameRef.current);
           monitorDropPathsRef.current = null;
           setMonitorFileDrop(false);
           setMonitorFileDropLabel(null);
@@ -1711,7 +1964,10 @@ function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  async function addMediaToTimeline(media: LibraryItem, explicitStart?: number) {
+  async function addMediaToTimeline(
+    media: LibraryItem,
+    explicitStart?: number,
+  ) {
     const overVideo = hasVideoAtPlayhead();
     const tl = timelineRef.current;
     let start = explicitStart;
@@ -1719,11 +1975,17 @@ function App() {
       const vEnd = tl.tracks
         .filter((t) => t.kind === "video" && !t.hidden && !t.locked)
         .flatMap((t) => t.clips)
-        .reduce((max, c) => Math.max(max, c.start + clipTimelineDuration(c)), 0);
+        .reduce(
+          (max, c) => Math.max(max, c.start + clipTimelineDuration(c)),
+          0,
+        );
       const aEnd = tl.tracks
         .filter((t) => t.kind === "audio" && !t.hidden && !t.locked)
         .flatMap((t) => t.clips)
-        .reduce((max, c) => Math.max(max, c.start + clipTimelineDuration(c)), 0);
+        .reduce(
+          (max, c) => Math.max(max, c.start + clipTimelineDuration(c)),
+          0,
+        );
       start = Math.max(vEnd, aEnd);
     }
     const targetStart = start ?? playheadRef.current;
@@ -1749,7 +2011,9 @@ function App() {
               (c.source_path === media.path || c.media_path === media.path) &&
               Math.abs(c.start - targetStart) < 0.05,
           ) ??
-        tlUpdated.tracks.flatMap((t) => t.clips).sort((a, b) => b.start - a.start)[0];
+        tlUpdated.tracks
+          .flatMap((t) => t.clips)
+          .sort((a, b) => b.start - a.start)[0];
       if (placed) {
         setSelectedClipId(placed.id);
         // Images dropped over video become PiP: give them a sensible size.
@@ -1758,14 +2022,11 @@ function App() {
           isImagePath(media.path) &&
           !(placed.filters ?? []).some((f) => f.kind === "transform")
         ) {
-          const withTf = await engineEdit<Timeline>(
-            "add_filter",
-            {
-              clipId: placed.id,
-              kind: "transform",
-              params: { x: 0, y: 0, scale: 0.5, rotation: 0, opacity: 1 },
-            },
-          );
+          const withTf = await engineEdit<Timeline>("add_filter", {
+            clipId: placed.id,
+            kind: "transform",
+            params: { x: 0, y: 0, scale: 0.5, rotation: 0, opacity: 1 },
+          });
           if (withTf) {
             tlUpdated = normalizeTimeline(withTf);
             setTimeline(tlUpdated);
@@ -1781,7 +2042,9 @@ function App() {
           : media.has_video
             ? "video"
             : "audio";
-      setStatus(`Added ${media.name} as ${kind} at ${formatTime(placed ? placed.start : targetStart)}`);
+      setStatus(
+        `Added ${media.name} as ${kind} at ${formatTime(placed ? placed.start : targetStart)}`,
+      );
     } finally {
       setBusy(false);
     }
@@ -1858,7 +2121,11 @@ function App() {
       setStatus("Unlinked");
       return;
     }
-    const partner = findLinkPartner(timeline, selectedClip.clip, playheadRef.current);
+    const partner = findLinkPartner(
+      timeline,
+      selectedClip.clip,
+      playheadRef.current,
+    );
     if (!partner) {
       setStatus("No audio/video partner found to link");
       return;
@@ -2009,8 +2276,12 @@ function App() {
     if (!resp) return null;
     const next = normalizeTimeline(resp);
     setTimeline(next);
-    const clip = next.tracks.flatMap((t) => t.clips).find((c) => c.id === clipId);
-    const added = [...(clip?.filters ?? [])].reverse().find((f) => f.kind === kind);
+    const clip = next.tracks
+      .flatMap((t) => t.clips)
+      .find((c) => c.id === clipId);
+    const added = [...(clip?.filters ?? [])]
+      .reverse()
+      .find((f) => f.kind === kind);
     setSelectedClipId(clipId);
     setFocusFilterId(added?.id ?? null);
     setBinFilter("applied");
@@ -2075,15 +2346,6 @@ function App() {
    * of those changes, a stored render no longer matches: drop it so preview
    * AND export fall back to the original instead of exporting a stale mask.
    * `status: "stale"` keeps the "press ✨ Remove to re-render" hint visible. */
-  const MAGIC_RENDER_KEYS = [
-    "strokes",
-    "keyframes",
-    "feather",
-    "expand",
-    "trackingAccuracy",
-    "removalStrength",
-  ] as const;
-
   function invalidateStaleMagicRender(
     kind: string,
     patch: Record<string, unknown>,
@@ -2116,8 +2378,28 @@ function App() {
       // opaque blobs like magic strokes survive. Replace mode (Reset to
       // default): the incoming object IS the new state.
       const merged = replace ? params : { ...saved.params, ...params };
+      const hadRender =
+        Boolean(saved.params.resultPath) ||
+        saved.params.status === "ready" ||
+        saved.params.status === "stale";
       invalidateStaleMagicRender(saved.kind, replace ? {} : params, merged);
-      await updateFilterParamsOnClip(clipId, filterId, merged);
+      const next = await updateFilterParamsOnClip(clipId, filterId, merged);
+      // The Applied inspector edits the SAME baked Magic Remove render the
+      // monitor panel does (it exposes Feather/Expand/Strength/Tracking too).
+      // Without this the render was dropped and never rebuilt, so editing it
+      // here looked like it did nothing — the monitor simply reverted to the
+      // original footage. "Reset to default" is excluded on purpose: it wipes
+      // the mask, so there is nothing left to re-render.
+      if (saved.kind === "magicremove" && hadRender && !replace && next) {
+        const clip =
+          next.tracks.flatMap((t) => t.clips).find((c) => c.id === clipId) ??
+          null;
+        const after = (clip?.filters?.find((f) => f.id === filterId)?.params ??
+          {}) as Record<string, unknown>;
+        if (magicResultReady(after, clip ?? undefined) === null) {
+          scheduleMagicReapply(Object.keys(params));
+        }
+      }
     });
   }
 
@@ -2173,7 +2455,12 @@ function App() {
     if (selectedClipId) {
       const sel = tl.tracks
         .flatMap((t) => t.clips)
-        .find((c) => c.id === selectedClipId && c.role === "video" && !isImagePath(c.media_path));
+        .find(
+          (c) =>
+            c.id === selectedClipId &&
+            c.role === "video" &&
+            !isImagePath(c.media_path),
+        );
       if (sel) {
         seekTimeline(sel.start);
         return sel;
@@ -2190,8 +2477,10 @@ function App() {
    * time-aligned exactly like the original file would be. */
   function previewTarget(clip: Clip): { path: string; shift: number } {
     if (magicToolRef.current) return { path: clip.media_path, shift: 0 };
-    const params = (findMagicRemove(clip.filters)?.params ??
-      null) as Record<string, unknown> | null;
+    const params = (findMagicRemove(clip.filters)?.params ?? null) as Record<
+      string,
+      unknown
+    > | null;
     const rp = magicResultReady(params, clip);
     if (!rp) return { path: clip.media_path, shift: 0 };
     return { path: rp, shift: magicScopeShift(params) };
@@ -2206,6 +2495,135 @@ function App() {
     }
   }
 
+  function syncLiveSlots() {
+    const active = activeSlotRef.current;
+    const live = videoSlotsRef.current[active] ?? null;
+    const back = videoSlotsRef.current[active === 0 ? 1 : 0] ?? null;
+    videoRef.current = live;
+    shadowVideoRef.current = back;
+    if (live) live.dataset.live = "1";
+    if (back) back.dataset.live = "0";
+  }
+
+  /** Reveal the hidden element once it has a frame. The outgoing element
+   * stays painted until this runs, so the monitor does not go black. */
+  function promoteIfSrc(src: string): boolean {
+    const live = videoRef.current;
+    if (live && live.getAttribute("src") === src && live.readyState >= 2) {
+      return true;
+    }
+    const incoming = shadowVideoRef.current;
+    if (!incoming || incoming.getAttribute("src") !== src || incoming.readyState < 2) {
+      return false;
+    }
+    activeSlotRef.current = activeSlotRef.current === 0 ? 1 : 0;
+    syncLiveSlots();
+    if (live && live !== videoRef.current) live.pause();
+    incomingLoadSrcRef.current = "";
+    return true;
+  }
+
+  function clearCutHandoff() {
+    if (handoffTimerRef.current) {
+      window.clearTimeout(handoffTimerRef.current);
+      handoffTimerRef.current = 0;
+    }
+    transitioningRef.current = false;
+  }
+
+  function armCutHandoff(ms = 400) {
+    transitioningRef.current = true;
+    if (handoffTimerRef.current) window.clearTimeout(handoffTimerRef.current);
+    handoffTimerRef.current = window.setTimeout(() => {
+      handoffTimerRef.current = 0;
+      const incoming = shadowVideoRef.current;
+      const src = incoming?.getAttribute("src") ?? "";
+      if (src && incoming && incoming.readyState >= 2) promoteIfSrc(src);
+      // A failed file must not freeze the playhead. The picture keeps the
+      // last frame until the incoming element can paint.
+      transitioningRef.current = false;
+    }, ms);
+  }
+
+  /** Decode `src` on the hidden element. `onReady` runs once a frame exists. */
+  function loadIncomingSource(
+    src: string,
+    clip: Clip,
+    shift: number,
+    onReady?: () => void,
+  ) {
+    const incoming = shadowVideoRef.current;
+    if (!incoming || !src) return;
+    if (onReady) incomingReadyRef.current = onReady;
+    const fireReady = () => {
+      if (incoming.getAttribute("src") !== src || incoming.readyState < 2) return;
+      const cb = incomingReadyRef.current;
+      incomingReadyRef.current = null;
+      cb?.();
+    };
+    const seekToClip = () => {
+      if (incoming.getAttribute("src") !== src) return;
+      let didSeek = false;
+      try {
+        const want = mediaTimeForClip(clip, playheadRef.current) - shift;
+        if (Math.abs(incoming.currentTime - want) > 0.05) {
+          incoming.currentTime = want;
+          didSeek = true;
+        }
+      } catch {
+        /* metadata not ready */
+      }
+      setElementRate(incoming, clipVideoRate(clip));
+      // Promote only once the incoming element can show this frame. A seek
+      // that has not landed yet would reveal black.
+      if (didSeek) incoming.addEventListener("seeked", fireReady, { once: true });
+      else if (incoming.readyState >= 2) fireReady();
+      else incoming.addEventListener("canplay", fireReady, { once: true });
+    };
+    if (incoming.getAttribute("src") === src && incoming.readyState >= 1) {
+      seekToClip();
+      return;
+    }
+    if (incomingLoadSrcRef.current === src) return;
+    incomingLoadSrcRef.current = src;
+    incoming.muted = true;
+    incoming.src = src;
+    incoming.load();
+    incoming.addEventListener("loadedmetadata", seekToClip, { once: true });
+  }
+
+  cutHandoffRef.current = {
+    loadIncoming: loadIncomingSource,
+    promoteIf: promoteIfSrc,
+    arm: armCutHandoff,
+    clear: clearCutHandoff,
+  };
+
+  /** Warm the hidden element shortly before a different-file cut. */
+  preloadNextRef.current = () => {
+    const now = performance.now();
+    if (now - lastPreloadAtRef.current < 200) return;
+    const tl = timelineRef.current;
+    const hit = videoUnderRef.current;
+    if (!tl || !hit || hit.clip.reverse || isImagePath(hit.clip.media_path)) return;
+    const end = hit.clip.start + clipTimelineDuration(hit.clip);
+    const remain = end - playheadRef.current;
+    if (remain <= 0 || remain > 0.75) return;
+    lastPreloadAtRef.current = now;
+    const next = nextClipAfter(tl, end, "video");
+    if (!next || next.clip.id === hit.clip.id || next.clip.reverse) return;
+    if (isImagePath(next.clip.media_path)) return;
+    if (next.clip.start > end + 0.04) return;
+    const nextTarget = previewTarget(next.clip);
+    const current = previewTarget(hit.clip);
+    if (nextTarget.path === current.path) return;
+    const src = convertFileSrcSafe(nextTarget.path);
+    if (!src) return;
+    const incoming = shadowVideoRef.current;
+    if (incoming?.getAttribute("src") === src) return;
+    loadIncomingSource(src, next.clip, nextTarget.shift);
+  };
+
   /** Hand the playhead back to real video after a gap / still-image stretch:
    * load the clip's source if needed, seek, and resume playback. Idempotent —
    * the load effect performs the same steps on source changes, and the guards
@@ -2214,16 +2632,18 @@ function App() {
   function ensureVideoPlaying(clip: Clip, t: number) {
     const video = videoRef.current;
     if (!video || !playingRef.current) return;
-    if (video.ended) {
+    const target = previewTarget(clip);
+    const wantSrc = convertFileSrcSafe(target.path);
+    if (!wantSrc) return;
+    if (video.ended && video.getAttribute("src") === wantSrc) {
       // The file is exhausted before the clip's out_point: leave the last
       // frame up — the wall path keeps the playhead moving to the clip end,
       // where boundary handling takes over. Re-seeking here every tick would
       // storm the element and freeze the picture anyway.
+      // A different src means the playhead has moved on; don't trap that cut
+      // on the exhausted element.
       return;
     }
-    const target = previewTarget(clip);
-    const wantSrc = convertFileSrcSafe(target.path);
-    if (!wantSrc) return;
     video.muted = true;
     const start = () => {
       try {
@@ -2247,12 +2667,47 @@ function App() {
             // An interrupted play() request (a boundary paused the element
             // again) must never tear down the whole playback session —
             // that desynced "media plays, playhead frozen" states.
-            if ((err as { name?: string } | null)?.name === "AbortError") return;
+            if ((err as { name?: string } | null)?.name === "AbortError")
+              return;
             setPlaying(false);
           });
       }
     };
     if (video.getAttribute("src") !== wantSrc) {
+      const incoming = shadowVideoRef.current;
+      if (incoming && playingRef.current) {
+        const reveal = () => {
+          if (!promoteIfSrc(wantSrc)) return;
+          const live = videoRef.current;
+          if (!live) return;
+          try {
+            const want = mediaTimeForClip(clip, playheadRef.current) - target.shift;
+            if (Math.abs(live.currentTime - want) > 0.05) live.currentTime = want;
+          } catch {
+            /* metadata not ready */
+          }
+          setElementRate(live, clipVideoRate(clip));
+          if (playingRef.current && live.paused) {
+            void live
+              .play()
+              .then(() => {
+                setPlaying(true);
+                rearmFrameClockRef.current?.();
+              })
+              .catch((err: unknown) => {
+                if ((err as { name?: string } | null)?.name === "AbortError") return;
+                setPlaying(false);
+              });
+          }
+          clearCutHandoff();
+        };
+        if (incoming.getAttribute("src") === wantSrc && incoming.readyState >= 2) {
+          reveal();
+        } else if (incomingLoadSrcRef.current !== wantSrc) {
+          loadIncomingSource(wantSrc, clip, target.shift, reveal);
+        }
+        return;
+      }
       video.src = wantSrc;
       video.load();
       video.addEventListener("loadedmetadata", start, { once: true });
@@ -2278,13 +2733,7 @@ function App() {
           el.load();
         }
         setMediaRate(el, audioPreviewRate(hit.clip));
-        const want = Math.max(
-          hit.clip.in_point,
-          Math.min(
-            hit.clip.in_point + (t - hit.clip.start) * clipSpeed(hit.clip),
-            hit.clip.out_point - 0.01,
-          ),
-        );
+        const want = mediaTimeForClip(hit.clip, t);
         try {
           if (el.ended) {
             // The file is exhausted before the clip's out_point: leave it
@@ -2306,7 +2755,89 @@ function App() {
     };
     const aHit = clipAtPlayhead(tl, t, "audio");
     syncOne(audioRef.current, aHit);
-    syncOne(audio2Ref.current ?? null, secondAudioAt(tl, t, aHit?.clip.id ?? null));
+    syncOne(
+      audio2Ref.current ?? null,
+      secondAudioAt(tl, t, aHit?.clip.id ?? null),
+    );
+    syncAudioExtras(tl, t);
+  }
+
+  /** Extras layer: every covering audio clip beyond the A-track and overdub
+   * elements. Each gets its own element positioned with the SAME
+   * timeline→media mapping as the built-in slots, so a 3-source stack (the
+   * clip's own audio + voiceover + background music) plays sample-aligned
+   * instead of dropping the third source silently.
+   *
+   * `correction` is the drift re-seek threshold for already-playing
+   * elements — the tight 0.12 value is passed from the frame-clock path
+   * (advance), the loose default from the wall path, mirroring how
+   * audio2 is handled in both. Paused elements always snap within 0.05
+   * before starting. */
+  function syncAudioExtras(tl: Timeline | null, t: number, correction = 0.25) {
+    const pool = extraAudioPoolRef.current;
+    const hits = allAudioHitsAt(tl, t);
+    const primaryId =
+      audioUnderRef.current?.clip.id ?? hits[0]?.clip.id ?? null;
+    const secondId =
+      audioUnder2Ref.current?.clip.id ?? hits[1]?.clip.id ?? null;
+    const wanted = new Map<string, UnderPlayhead>();
+    for (const h of hits) {
+      if (h.clip.id === primaryId || h.clip.id === secondId) continue;
+      wanted.set(h.clip.id, h);
+    }
+    // Drop elements whose clip no longer exists anywhere in the timeline
+    // (deleted / undone) — otherwise the media lingers for the session.
+    if (tl) {
+      const live = new Set(
+        tl.tracks.flatMap((tr) => tr.clips.map((c) => c.id)),
+      );
+      for (const [clipId, el] of pool) {
+        if (!live.has(clipId)) {
+          el.pause();
+          el.removeAttribute("src");
+          pool.delete(clipId);
+        }
+      }
+    }
+    for (const [clipId, hit] of wanted) {
+      let el = pool.get(clipId) ?? null;
+      if (!el) {
+        el = document.createElement("audio");
+        el.preload = "auto";
+        // A fresh element defaults to volume 1.0; hold it at the monitor
+        // level until the fade pass (same or next clock publish) computes
+        // the clip's real gain, so entering clips never pop in loud.
+        el.volume = monitorMutedRef.current ? 0 : monitorVolumeRef.current;
+        pool.set(clipId, el);
+      }
+      const src = convertFileSrcSafe(hit.clip.media_path);
+      if (!src) continue;
+      if (el.getAttribute("src") !== src) {
+        el.src = src;
+        el.load();
+      }
+      setMediaRate(el, audioPreviewRate(hit.clip));
+      const want = mediaTimeForClip(hit.clip, t);
+      try {
+        if (el.ended) {
+          // The file is exhausted before the clip's out_point: leave it
+          // silent — same policy as syncOne (the wall clock keeps the
+          // playhead moving; a fresh src resets `ended`).
+        } else if (el.paused) {
+          if (Math.abs(el.currentTime - want) > 0.05) el.currentTime = want;
+          if (playingRef.current) void el.play().catch(() => undefined);
+        } else if (Math.abs(el.currentTime - want) > correction) {
+          el.currentTime = want;
+        }
+      } catch {
+        /* metadata not ready — the next tick corrects */
+      }
+    }
+    // Anything still pooled but not covering now must be silent.
+    for (const [clipId, el] of pool) {
+      if (!wanted.has(clipId) && !el.paused) el.pause();
+    }
+    audioExtrasRef.current = wanted;
   }
 
   /** Clip-scoped filter param update (updateFilterParams is bound to the
@@ -2366,10 +2897,13 @@ function App() {
    * strokes) and remove the rest. Earlier builds could stack duplicates via
    * the commit race; render/export read only the first filter, so the extra
    * filters' regions were never removed. */
-  async function consolidateMagicFilters(clipId: string): Promise<string | null> {
+  async function consolidateMagicFilters(
+    clipId: string,
+  ): Promise<string | null> {
     const clip =
-      timelineRef.current?.tracks.flatMap((t) => t.clips).find((c) => c.id === clipId) ??
-      null;
+      timelineRef.current?.tracks
+        .flatMap((t) => t.clips)
+        .find((c) => c.id === clipId) ?? null;
     const dups = (clip?.filters ?? []).filter((f) => f.kind === "magicremove");
     if (dups.length <= 1) return dups[0]?.id ?? null;
     const [first, ...rest] = dups;
@@ -2408,15 +2942,26 @@ function App() {
   ): Promise<{ filterId: string; params: Record<string, unknown> } | null> {
     await consolidateMagicFilters(clipId);
     const tl = timelineRef.current;
-    const clip = tl?.tracks.flatMap((t) => t.clips).find((c) => c.id === clipId);
+    const clip = tl?.tracks
+      .flatMap((t) => t.clips)
+      .find((c) => c.id === clipId);
     const existing = clip?.filters?.find((x) => x.kind === "magicremove");
     if (existing) {
-      const merged = {
-        ...((existing.params ?? {}) as Record<string, unknown>),
-        ...patch,
-      };
+      const prev = (existing.params ?? {}) as Record<string, unknown>;
+      const merged = { ...prev, ...patch };
+      const hadRender =
+        Boolean(prev.resultPath) ||
+        prev.status === "ready" ||
+        prev.status === "stale";
       invalidateStaleMagicRender("magicremove", patch, merged);
       const next = await updateFilterParamsOnClip(clipId, existing.id, merged);
+      if (hadRender && clip) {
+        const saved = (findMagicIn(next, clipId)?.params ??
+          {}) as Record<string, unknown>;
+        if (magicResultReady(saved, clip) === null) {
+          scheduleMagicReapply(Object.keys(patch));
+        }
+      }
       return findMagicIn(next, clipId);
     }
     const hasStrokes = Array.isArray(patch.strokes) && patch.strokes.length > 0;
@@ -2426,7 +2971,11 @@ function App() {
       {
         clipId,
         kind: "magicremove",
-        params: { ...defaultParams("magicremove"), ...magicDraftRef.current, ...patch },
+        params: {
+          ...defaultParams("magicremove"),
+          ...magicDraftRef.current,
+          ...patch,
+        },
       },
       { onError: (e) => setStatus(String(e)) },
     );
@@ -2458,16 +3007,32 @@ function App() {
     }
     await consolidateMagicFilters(target.id);
     const existing = magicFilterOf(
-      timelineRef.current?.tracks.flatMap((t) => t.clips).find((c) => c.id === target.id) ??
-        null,
+      timelineRef.current?.tracks
+        .flatMap((t) => t.clips)
+        .find((c) => c.id === target.id) ?? null,
     );
     if (existing) {
-      const merged = {
-        ...((existing.params ?? {}) as Record<string, unknown>),
-        ...patch,
-      };
+      const prev = (existing.params ?? {}) as Record<string, unknown>;
+      const merged = { ...prev, ...patch };
+      // A render existed (or is already stale from an earlier tweak in the
+      // same drag) — the render key check below decides whether this change
+      // broke it.
+      const hadRender =
+        Boolean(prev.resultPath) ||
+        prev.status === "ready" ||
+        prev.status === "stale";
       invalidateStaleMagicRender("magicremove", patch, merged);
-      await updateFilterParamsOnClip(target.id, existing.id, merged);
+      const next = await updateFilterParamsOnClip(target.id, existing.id, merged);
+      if (hadRender) {
+        const saved = (findMagicIn(next, target.id)?.params ??
+          {}) as Record<string, unknown>;
+        if (magicResultReady(saved, target) === null) {
+          // The finished render no longer matches. Re-apply automatically so
+          // the slider visibly does something, instead of reverting the monitor
+          // to the original footage and waiting for a second Remove click.
+          scheduleMagicReapply(Object.keys(patch));
+        }
+      }
       return;
     }
     const hasStrokes = Array.isArray(patch.strokes) && patch.strokes.length > 0;
@@ -2498,7 +3063,8 @@ function App() {
     const next = normalizeTimeline(resp);
     setTimeline(next);
     const added = magicFilterOf(
-      next.tracks.flatMap((t) => t.clips).find((c) => c.id === target.id) ?? null,
+      next.tracks.flatMap((t) => t.clips).find((c) => c.id === target.id) ??
+        null,
     );
     if (added) setFocusFilterId(added.id);
   }
@@ -2514,8 +3080,10 @@ function App() {
       setBlurTool(false);
       setKeyTool(null);
       if (playingRef.current) {
-        if (videoRef.current && !videoRef.current.paused) videoRef.current.pause();
-        if (audioRef.current && !audioRef.current.paused) audioRef.current.pause();
+        if (videoRef.current && !videoRef.current.paused)
+          videoRef.current.pause();
+        if (audioRef.current && !audioRef.current.paused)
+          audioRef.current.pause();
         // See pauseForRegionTool: release the reverse chain or the loop stalls.
         cancelAnimationFrame(reverseRafRef.current);
         reverseRafRef.current = 0;
@@ -2526,10 +3094,15 @@ function App() {
       // Heal duplicates: earlier builds could stack several magicremove
       // filters on a clip (commit race). Merge their strokes into the first
       // and drop the rest — only the first filter is ever rendered.
-      if ((target.filters ?? []).filter((f) => f.kind === "magicremove").length > 1) {
+      if (
+        (target.filters ?? []).filter((f) => f.kind === "magicremove").length >
+        1
+      ) {
         void queueMagic(() => consolidateMagicFilters(target.id));
       }
     }
+    // Leaving the tool abandons any queued re-apply: the user is done tuning.
+    if (!on) cancelMagicReapply();
     setMagicTool(on);
     if (on) setMagicStatus(null);
   }
@@ -2541,7 +3114,9 @@ function App() {
   }) {
     const cleared = Array.isArray(patch.strokes) && patch.strokes.length === 0;
     void upsertMagicParams(
-      cleared ? { ...patch, resultPath: "", renderKey: "", status: "idle" } : patch,
+      cleared
+        ? { ...patch, resultPath: "", renderKey: "", status: "idle" }
+        : patch,
     );
     if (cleared) {
       setMagicStatus(null);
@@ -2550,42 +3125,135 @@ function App() {
     }
   }
 
-  async function runMagicTrack(mask?: {
-    strokes?: MagicStroke[];
-    anchorTime?: number | null;
-  }) {
+  /* --- Auto-apply: making the Advanced controls actually take effect -----
+   *
+   * Changing feather / expand / strength / engine used to DROP the stored
+   * render and stop there. The monitor fell back to the original footage, so
+   * the logo came back and the setting looked like it had done nothing — the
+   * user had to know to press Remove a second time. These helpers close that
+   * loop: the changed keys are collected and re-applied once the user stops
+   * dragging, so a slider behaves like a slider.
+   *
+   * Only ever fires when a render already existed (i.e. the user has already
+   * committed to a removal), so a fresh mask never triggers a surprise job.
+   */
+  function scheduleMagicReapply(keys: string[]) {
+    // `MAGIC_REAPPLY_KEYS` lives in effects.ts so the QA test can assert that
+    // every render-invalidating param is also re-appliable — a surface that
+    // invalidates without re-applying is the "controls do nothing" bug.
+    const interesting = keys.filter((k) =>
+      touchesMagicRender({ [k]: true }),
+    );
+    if (interesting.length === 0) return;
+    for (const k of interesting) magicReapplyKeysRef.current.add(k);
+    if (magicReapplyTimerRef.current) {
+      window.clearTimeout(magicReapplyTimerRef.current);
+    }
+    setMagicApplying(true);
+    magicReapplyTimerRef.current = window.setTimeout(() => {
+      magicReapplyTimerRef.current = 0;
+      void runMagicAutoApply();
+    }, 650);
+  }
+
+  function cancelMagicReapply() {
+    if (magicReapplyTimerRef.current) {
+      window.clearTimeout(magicReapplyTimerRef.current);
+      magicReapplyTimerRef.current = 0;
+    }
+    magicReapplyKeysRef.current.clear();
+    setMagicApplying(false);
+  }
+
+  /** Re-run the pipeline so the tweak is visible. Tracking accuracy is the one
+   * key that cannot change an already-baked render — it steers the tracker —
+   * so when the mask was tracked it re-tracks first, which is what "applied"
+   * means for that control. */
+  async function runMagicAutoApply() {
+    // A job is already running — re-arm quietly (no state churn) and look
+    // again shortly; the queued keys stay put until we can actually use them.
+    if (magicBusyRef.current) {
+      magicReapplyTimerRef.current = window.setTimeout(() => {
+        magicReapplyTimerRef.current = 0;
+        void runMagicAutoApply();
+      }, 650);
+      return;
+    }
+    const keys = magicReapplyKeysRef.current;
+    if (keys.size === 0) return;
+    magicReapplyKeysRef.current = new Set();
+    setMagicApplying(false);
+    const clip = resolveMagicTarget();
+    if (!clip) return;
+    const f = findMagicIn(timelineRef.current, clip.id);
+    if (!f) return;
+    // No mask left (e.g. "Reset to default" in the Applied inspector) — there
+    // is nothing to reconstruct, so a re-render would only fail.
+    if (!Array.isArray(f.params.strokes) || f.params.strokes.length === 0) return;
+    const kfs = Array.isArray(f.params.keyframes) ? f.params.keyframes : [];
+    if (keys.has("trackingAccuracy") && kfs.length > 0) {
+      await runMagicTrack(undefined, { auto: true });
+      // Tracking failed or was cancelled — it already reported why, and
+      // rendering now would bake the OLD keyframes as if nothing happened.
+      const after = findMagicIn(timelineRef.current, clip.id);
+      if (!after || after.params.status !== "tracked") return;
+    }
+    await runMagicRemoveRender(undefined, { auto: true });
+  }
+
+  async function runMagicTrack(
+    mask?: {
+      strokes?: MagicStroke[];
+      anchorTime?: number | null;
+    },
+    opts?: { auto?: boolean },
+  ) {
+    const auto = !!opts?.auto;
+    if (!auto) cancelMagicReapply();
     const clip = resolveMagicTarget();
     if (!clip) {
-      setMagicError("Scrub the playhead over a video clip first, then brush and track.");
+      setMagicError(
+        "Scrub the playhead over a video clip first, then brush and track.",
+      );
       return;
     }
     // Window FIRST — the user must immediately see that something happened.
     setMagicBusy({ phase: "tracking", percent: 0 });
     setMagicStatus(null);
-    setStatus("✨ Magic Remove: tracking the mask across the clip — watch it follow on the timeline.");
+    setStatus(
+      auto
+        ? "✨ Magic Remove: re-tracking with the new accuracy…"
+        : "✨ Magic Remove: tracking the mask across the clip — watch it follow on the timeline.",
+    );
     try {
       let f = findMagicIn(timelineRef.current, clip.id);
       // Self-heal: mask visible in the panel but not saved yet (commit race
       // or earlier failure) → save the panel's mask now, then continue.
       if (!f || !(Array.isArray(f.params.strokes) && f.params.strokes.length)) {
         if (!mask?.strokes?.length) {
-          throw new Error("No mask saved — brush over the element first, then try again");
+          throw new Error(
+            "No mask saved — brush over the element first, then try again",
+          );
         }
         f = await commitMagicFilter(clip.id, {
           strokes: mask.strokes,
           ...(mask.anchorTime != null ? { anchorTime: mask.anchorTime } : {}),
         });
-        if (!f) throw new Error("Could not save the mask — brush again and retry");
+        if (!f)
+          throw new Error("Could not save the mask — brush again and retry");
       }
       const p = f.params;
       // Clip-scoped work window: track (and later render) only the source
       // range this clip instance actually uses — keyframe times stay
       // source-absolute so the Adjust tool and overlay need no remapping.
       const scope = { scopeIn: clip.in_point, scopeOut: clip.out_point };
-      const res = await invoke<{ keyframes: MagicKeyframe[] }>("magic_remove_track", {
-        source: clip.media_path,
-        params: { ...p, ...scope },
-      });
+      const res = await invoke<{ keyframes: MagicKeyframe[] }>(
+        "magic_remove_track",
+        {
+          source: clip.media_path,
+          params: { ...p, ...scope },
+        },
+      );
       await queueFilterCommit(() =>
         updateFilterParamsOnClip(clip.id, f.filterId, {
           ...p,
@@ -2596,10 +3264,12 @@ function App() {
           renderKey: "",
         }),
       );
-      setMagicStatus(
-        "Tracked across the clip — press ✨ Remove, or use Adjust to correct the mask.",
-      );
-      setStatus("✨ Magic Remove: mask tracked across the clip.");
+      if (!auto) {
+        setMagicStatus(
+          "Tracked across the clip — press ✨ Remove, or use Adjust to correct the mask.",
+        );
+        setStatus("✨ Magic Remove: mask tracked across the clip.");
+      }
     } catch (e) {
       handleMagicError(e, "Tracking");
     } finally {
@@ -2607,13 +3277,20 @@ function App() {
     }
   }
 
-  async function runMagicRemoveRender(mask?: {
-    strokes?: MagicStroke[];
-    anchorTime?: number | null;
-  }) {
+  async function runMagicRemoveRender(
+    mask?: {
+      strokes?: MagicStroke[];
+      anchorTime?: number | null;
+    },
+    opts?: { auto?: boolean },
+  ) {
+    const auto = !!opts?.auto;
+    if (!auto) cancelMagicReapply();
     const clip = resolveMagicTarget();
     if (!clip) {
-      setMagicError("Scrub the playhead over a video clip first, then brush and press Remove.");
+      setMagicError(
+        "Scrub the playhead over a video clip first, then brush and press Remove.",
+      );
       return;
     }
     // Window FIRST — the user must immediately see that Remove is working.
@@ -2624,13 +3301,16 @@ function App() {
       // Self-heal: mask visible in the panel but not saved yet → save it now.
       if (!f || !(Array.isArray(f.params.strokes) && f.params.strokes.length)) {
         if (!mask?.strokes?.length) {
-          throw new Error("No mask saved — brush over the element first, then press Remove again");
+          throw new Error(
+            "No mask saved — brush over the element first, then press Remove again",
+          );
         }
         f = await commitMagicFilter(clip.id, {
           strokes: mask.strokes,
           ...(mask.anchorTime != null ? { anchorTime: mask.anchorTime } : {}),
         });
-        if (!f) throw new Error("Could not save the mask — brush again and retry");
+        if (!f)
+          throw new Error("Could not save the mask — brush again and retry");
       }
       const p = f.params;
       const scope = { scopeIn: clip.in_point, scopeOut: clip.out_point };
@@ -2657,11 +3337,20 @@ function App() {
           "Render finished but saving failed — press Remove again (the render is cached and will be instant)",
         );
       }
-      setMagicStatus("Removed ✓ — scrub or play to preview; export bakes it in.");
-      setStatus("✨ Magic Remove finished — the monitor now previews the cleaned video (original file untouched).");
-      // Auto-apply: leave the tool the moment the render is saved so the
-      // monitor swaps to the cleaned sidecar immediately — no Done click.
-      setMagicTool(false);
+      setMagicStatus(
+        auto
+          ? "Updated ✓ — your new settings are applied."
+          : "Removed ✓ — scrub or play to preview; export bakes it in.",
+      );
+      setStatus(
+        auto
+          ? "✨ Magic Remove: settings applied — the monitor previews the updated result."
+          : "✨ Magic Remove finished — the monitor now previews the cleaned video (original file untouched).",
+      );
+      // Leave the tool the moment the render is saved so the monitor swaps to
+      // the cleaned sidecar immediately — no Done click. An auto re-apply must
+      // NOT: the user is still in the panel adjusting settings.
+      if (!auto) setMagicTool(false);
     } catch (e) {
       handleMagicError(e, "Removal");
     } finally {
@@ -2675,7 +3364,9 @@ function App() {
     const msg = cleanMagicErr(String(e));
     if (msg.toLowerCase().includes("cancelled")) {
       setMagicStatus(`${what} cancelled — nothing changed.`);
-      setStatus(`✨ Magic Remove ${what.toLowerCase()} cancelled — nothing changed.`);
+      setStatus(
+        `✨ Magic Remove ${what.toLowerCase()} cancelled — nothing changed.`,
+      );
       return;
     }
     setMagicStatus(`${what} failed: ${msg}`);
@@ -2684,6 +3375,7 @@ function App() {
   }
 
   function cancelMagic() {
+    cancelMagicReapply();
     void invoke("magic_remove_cancel").catch(() => undefined);
   }
 
@@ -2710,8 +3402,10 @@ function App() {
   /** Pause playback for interactive region tools (same as Magic Remove). */
   function pauseForRegionTool() {
     if (playingRef.current) {
-      if (videoRef.current && !videoRef.current.paused) videoRef.current.pause();
-      if (audioRef.current && !audioRef.current.paused) audioRef.current.pause();
+      if (videoRef.current && !videoRef.current.paused)
+        videoRef.current.pause();
+      if (audioRef.current && !audioRef.current.paused)
+        audioRef.current.pause();
       // Release the reverse stepper's rAF chain: a non-zero reverseRafRef
       // makes the ONE playback loop bail forever, so the playhead would stay
       // frozen when playback resumes (the picture would still roll).
@@ -2726,18 +3420,26 @@ function App() {
     if (on) {
       const target = resolveVisualTarget();
       if (!target) {
-        setStatus("Park the playhead on a video or image clip to use the Blur tool");
+        setStatus(
+          "Park the playhead on a video or image clip to use the Blur tool",
+        );
         return;
       }
       setCropTool(false);
       setKeyTool(null);
       pauseForRegionTool();
       if (selectedClipId !== target.id) setSelectedClipId(target.id);
-      const existing = (target.filters ?? []).find((f) => f.kind === "blurregion");
+      const existing = (target.filters ?? []).find(
+        (f) => f.kind === "blurregion",
+      );
       if (!existing) {
         void engineEdit<Timeline>(
           "add_filter",
-          { clipId: target.id, kind: "blurregion", params: defaultParams("blurregion") },
+          {
+            clipId: target.id,
+            kind: "blurregion",
+            params: defaultParams("blurregion"),
+          },
           { onError: (e) => setStatus(String(e)) },
         ).then((next) => {
           if (next) setTimeline(normalizeTimeline(next));
@@ -2760,7 +3462,9 @@ function App() {
   const monitorBlurRegion = useMemo(() => {
     const clip = videoUnderPlayhead?.clip;
     if (!clip) return null;
-    const f = (clip.filters ?? []).find((x) => x.kind === "blurregion" && x.enabled);
+    const f = (clip.filters ?? []).find(
+      (x) => x.kind === "blurregion" && x.enabled,
+    );
     if (!f) return null;
     return {
       clipId: clip.id,
@@ -2800,19 +3504,22 @@ function App() {
         mediaTimeForClip(clip, playheadRef.current) - clip.in_point,
       );
       const anchor: RegionState = regionStateAt(br.params, t);
-      const res = await invoke<{ keyframes: MagicKeyframe[] }>("blur_region_track", {
-        source: clip.media_path,
-        region: {
-          x: anchor.x,
-          y: anchor.y,
-          w: anchor.w,
-          h: anchor.h,
-          anchorTime: t,
-          scopeIn: clip.in_point,
-          scopeOut: clip.out_point,
-          accuracy: "medium",
+      const res = await invoke<{ keyframes: MagicKeyframe[] }>(
+        "blur_region_track",
+        {
+          source: clip.media_path,
+          region: {
+            x: anchor.x,
+            y: anchor.y,
+            w: anchor.w,
+            h: anchor.h,
+            anchorTime: t,
+            scopeIn: clip.in_point,
+            scopeOut: clip.out_point,
+            accuracy: "medium",
+          },
         },
-      });
+      );
       const kfs = (res.keyframes ?? []).map((k) => ({
         t: k.t,
         x: anchor.x + k.dx,
@@ -2871,7 +3578,9 @@ function App() {
     if (mode) {
       const target = resolveVisualTarget();
       if (!target) {
-        setStatus("Park the playhead on a video or image clip to remove a background");
+        setStatus(
+          "Park the playhead on a video or image clip to remove a background",
+        );
         return;
       }
       setCropTool(false);
@@ -2934,9 +3643,13 @@ function App() {
     keyFilterIdsRef.current = {
       clipId: clip?.id,
       chroma: ck?.id,
-      chromaParams: ck ? ((ck.params ?? {}) as Record<string, unknown>) : undefined,
+      chromaParams: ck
+        ? ((ck.params ?? {}) as Record<string, unknown>)
+        : undefined,
       mask: bm?.id,
-      maskParams: bm ? ((bm.params ?? {}) as Record<string, unknown>) : undefined,
+      maskParams: bm
+        ? ((bm.params ?? {}) as Record<string, unknown>)
+        : undefined,
     };
   }, [monitorKeyFilters, videoUnderPlayhead]);
 
@@ -2960,10 +3673,11 @@ function App() {
       const path = await invoke<string>("save_bg_mask", { data: dataUrl });
       await commitMaskParams({ maskPath: path, maskKey });
     } catch (e) {
-      setStatus("Could not save the selection mask: " + cleanMagicErr(String(e)));
+      setStatus(
+        "Could not save the selection mask: " + cleanMagicErr(String(e)),
+      );
     }
   }
-
 
   function openAdvancedAudioForClip(
     clipId: string,
@@ -2992,10 +3706,14 @@ function App() {
       typeof vol?.params?.gain === "number" ? (vol.params.gain as number) : 1;
     const pitch = hit.clip.filters?.find((f) => f.kind === "pitch");
     const initialSemitones =
-      typeof pitch?.params?.semitones === "number" ? (pitch.params.semitones as number) : 0;
+      typeof pitch?.params?.semitones === "number"
+        ? (pitch.params.semitones as number)
+        : 0;
     const initialVoicePreset =
       typeof pitch?.params?.preset === "string" &&
-        ["male", "female", "child", "custom"].includes(pitch.params.preset as string)
+      ["male", "female", "child", "custom"].includes(
+        pitch.params.preset as string,
+      )
         ? (pitch.params.preset as "male" | "female" | "child" | "custom")
         : undefined;
     setSelectedClipId(audioClipId);
@@ -3088,7 +3806,9 @@ function App() {
       if (!resp) return;
       const next = normalizeTimeline(resp);
       setTimeline(next);
-      const again = next.tracks.flatMap((t) => t.clips).find((c) => c.id === clipId);
+      const again = next.tracks
+        .flatMap((t) => t.clips)
+        .find((c) => c.id === clipId);
       vol = again?.filters?.find((f) => f.kind === "volume");
     }
     if (!vol) return;
@@ -3104,7 +3824,11 @@ function App() {
     if (updated) setTimeline(normalizeTimeline(updated));
   }
 
-  async function setAudioFades(clipId: string, fadeIn: number, fadeOut: number) {
+  async function setAudioFades(
+    clipId: string,
+    fadeIn: number,
+    fadeOut: number,
+  ) {
     const next = await engineEdit<Timeline>(
       "set_clip_fades",
       {
@@ -3233,7 +3957,8 @@ function App() {
       if (!prev || prev.clipId !== found!.id) return prev;
       const fadeIn = found!.fade_in ?? prev.fadeIn;
       const fadeOut = found!.fade_out ?? prev.fadeOut;
-      const filtersChanged = (prev.audioFilters ?? []) !== (found!.filters ?? []);
+      const filtersChanged =
+        (prev.audioFilters ?? []) !== (found!.filters ?? []);
       if (
         prev.fadeIn === fadeIn &&
         prev.fadeOut === fadeOut &&
@@ -3255,7 +3980,11 @@ function App() {
     });
   }, [timeline, advancedAudio?.clipId]);
 
-  async function cutAudioSelection(clipId: string, selStart: number, selEnd: number) {
+  async function cutAudioSelection(
+    clipId: string,
+    selStart: number,
+    selEnd: number,
+  ) {
     const hit = findClipById(clipId);
     if (!hit) return;
     const clip = hit.clip;
@@ -3399,12 +4128,7 @@ function App() {
       audioUnderPlayhead?.clip.media_path ??
       null
     );
-  }, [
-    selectedMedia,
-    selectedClip,
-    videoUnderPlayhead,
-    audioUnderPlayhead,
-  ]);
+  }, [selectedMedia, selectedClip, videoUnderPlayhead, audioUnderPlayhead]);
 
   const canExport = hasTimelineClips || !!exportSource;
 
@@ -3419,8 +4143,12 @@ function App() {
         ? img
         : null;
     if (!srcEl) return null;
-    const w = isVideo ? (video as HTMLVideoElement).videoWidth : (img as HTMLImageElement).naturalWidth;
-    const h = isVideo ? (video as HTMLVideoElement).videoHeight : (img as HTMLImageElement).naturalHeight;
+    const w = isVideo
+      ? (video as HTMLVideoElement).videoWidth
+      : (img as HTMLImageElement).naturalWidth;
+    const h = isVideo
+      ? (video as HTMLVideoElement).videoHeight
+      : (img as HTMLImageElement).naturalHeight;
     const assetSrc = srcEl.getAttribute("src");
     const draw = (el: HTMLVideoElement | HTMLImageElement): string => {
       const canvas = document.createElement("canvas");
@@ -3466,7 +4194,9 @@ function App() {
     });
   }, []);
 
-  const [exportPreviewFrame, setExportPreviewFrame] = useState<string | null>(null);
+  const [exportPreviewFrame, setExportPreviewFrame] = useState<string | null>(
+    null,
+  );
 
   function openExportDialog() {
     if (!canExport) {
@@ -3525,7 +4255,9 @@ function App() {
   async function newProject() {
     if (
       timeline?.tracks.some((t) => t.clips.length > 0) &&
-      !window.confirm("Start a new project? The current timeline will be cleared.")
+      !window.confirm(
+        "Start a new project? The current timeline will be cleared.",
+      )
     ) {
       return;
     }
@@ -3613,7 +4345,11 @@ function App() {
       // "cancelled" comes from the Rust MediaError::Cancelled display when
       // the user aborts the encode — not an error to alarm about.
       const msg = String(e);
-      setStatus(/^cancel/i.test(msg) ? "Export cancelled — partial output discarded" : msg);
+      setStatus(
+        /^cancel/i.test(msg)
+          ? "Export cancelled — partial output discarded"
+          : msg,
+      );
     } finally {
       setBusy(false);
       setExportProgress(0);
@@ -3702,13 +4438,12 @@ function App() {
     const tl = timelineRef.current;
     if (!tl) return;
     const under =
-      clipAtPlayhead(tl, ph, "video") ??
-      clipAtPlayhead(tl, ph, "audio");
+      clipAtPlayhead(tl, ph, "video") ?? clipAtPlayhead(tl, ph, "audio");
     const sel = selectedClip;
     const selectedUnder =
       sel &&
-        ph > sel.clip.start &&
-        ph < sel.clip.start + clipTimelineDuration(sel.clip)
+      ph > sel.clip.start &&
+      ph < sel.clip.start + clipTimelineDuration(sel.clip)
         ? sel.clip
         : null;
     const clip = selectedUnder ?? under?.clip;
@@ -3737,7 +4472,8 @@ function App() {
     const f = (clip.filters ?? []).find((x) => x.kind === "text" && x.enabled);
     if (!f) return null;
     const p = (f.params ?? {}) as Record<string, unknown>;
-    const str = (v: unknown, d: string) => (typeof v === "string" && v.trim() ? v : d);
+    const str = (v: unknown, d: string) =>
+      typeof v === "string" && v.trim() ? v : d;
     const num = (v: unknown, d: number) =>
       typeof v === "number" && Number.isFinite(v) ? v : d;
     return {
@@ -3771,7 +4507,9 @@ function App() {
   const monitorTransform = useMemo(() => {
     const target = monitorTargetClip;
     if (!target) return null;
-    const f = (target.filters ?? []).find((x) => x.kind === "transform" && x.enabled);
+    const f = (target.filters ?? []).find(
+      (x) => x.kind === "transform" && x.enabled,
+    );
     if (!f) return null;
     const p = (f.params ?? {}) as Record<string, unknown>;
     const num = (v: unknown, d: number) =>
@@ -3815,7 +4553,10 @@ function App() {
   const magicStale = useMemo(() => {
     if (!magicParams) return false;
     const p = magicParams as Record<string, unknown>;
-    return p.status === "stale" || (Boolean(p.resultPath) && magicResultReady(p) === null);
+    return (
+      p.status === "stale" ||
+      (Boolean(p.resultPath) && magicResultReady(p) === null)
+    );
   }, [magicParams]);
 
   // Escape exits the Magic Remove tool.
@@ -3830,6 +4571,17 @@ function App() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [magicTool]);
+
+  // Never leave a queued Magic Remove re-apply timer running past unmount.
+  useEffect(
+    () => () => {
+      if (magicReapplyTimerRef.current) {
+        window.clearTimeout(magicReapplyTimerRef.current);
+        magicReapplyTimerRef.current = 0;
+      }
+    },
+    [],
+  );
 
   // Region tools only exist over a visual clip — leaving video mode closes
   // them so the toolbar buttons and gesture ownership never go stale.
@@ -3863,7 +4615,8 @@ function App() {
     ) => {
       const num = (v: unknown, d: number) =>
         typeof v === "number" && Number.isFinite(v) ? v : d;
-      const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+      const clamp = (v: number, lo: number, hi: number) =>
+        Math.max(lo, Math.min(hi, v));
       const clip = timelineRef.current?.tracks
         .flatMap((t) => t.clips)
         .find((c) => c.id === clipId);
@@ -3933,7 +4686,12 @@ function App() {
 
   /** Main-preview transform gestures (target resolved in the monitor). */
   const commitTransform = useCallback(
-    async (patch: { x?: number; y?: number; scale?: number; opacity?: number }) => {
+    async (patch: {
+      x?: number;
+      y?: number;
+      scale?: number;
+      opacity?: number;
+    }) => {
       const target = monitorTargetClip;
       if (!target) return;
       await commitTransformForClip(target.id, patch);
@@ -3943,71 +4701,81 @@ function App() {
 
   /** Monitor "Text" button flow: a preset style + typed text from the picker
    * becomes (or replaces) the Text filter on the displayed clip. */
-  const addStyledTextFromMonitor = useCallback(async (style: TextPresetParams & { text: string }) => {
-    const clip = videoUnderRef.current?.clip;
-    if (!clip) {
-      setStatus("Park the playhead on a clip to add a title");
-      return;
-    }
-    const text = style.text.trim();
-    if (!text) {
-      setStatus("Type the title text first");
-      return;
-    }
-    const params = {
-      text,
-      size: Math.max(1, Math.min(30, style.size)),
-      color: style.color,
-      x: Math.max(-1, Math.min(1, style.x ?? 0)),
-      y: Math.max(-1, Math.min(1, style.y)),
-      box: style.box,
-      ...(style.box ? { boxcolor: style.boxcolor ?? "#00000073" } : {}),
-      ...(style.box ? { boxborderw: style.boxborderw ?? 14 } : {}),
-      ...(style.borderw && style.borderw > 0
-        ? { borderw: style.borderw, bordercolor: style.bordercolor ?? "#000000" }
-        : {}),
-      shadow: style.shadow !== false,
-    };
-    const existing = (clip.filters ?? []).find((f) => f.kind === "text");
-    const onError = (e: unknown) => setStatus(String(e));
-    let updated = existing
-      ? await engineEdit<Timeline>(
-          "update_filter",
+  const addStyledTextFromMonitor = useCallback(
+    async (style: TextPresetParams & { text: string }) => {
+      const clip = videoUnderRef.current?.clip;
+      if (!clip) {
+        setStatus("Park the playhead on a clip to add a title");
+        return;
+      }
+      const text = style.text.trim();
+      if (!text) {
+        setStatus("Type the title text first");
+        return;
+      }
+      const params = {
+        text,
+        size: Math.max(1, Math.min(30, style.size)),
+        color: style.color,
+        x: Math.max(-1, Math.min(1, style.x ?? 0)),
+        y: Math.max(-1, Math.min(1, style.y)),
+        box: style.box,
+        ...(style.box ? { boxcolor: style.boxcolor ?? "#00000073" } : {}),
+        ...(style.box ? { boxborderw: style.boxborderw ?? 14 } : {}),
+        ...(style.borderw && style.borderw > 0
+          ? {
+              borderw: style.borderw,
+              bordercolor: style.bordercolor ?? "#000000",
+            }
+          : {}),
+        shadow: style.shadow !== false,
+      };
+      const existing = (clip.filters ?? []).find((f) => f.kind === "text");
+      const onError = (e: unknown) => setStatus(String(e));
+      let updated = existing
+        ? await engineEdit<Timeline>(
+            "update_filter",
+            {
+              clipId: clip.id,
+              filterId: existing.id,
+              params,
+            },
+            { onError },
+          )
+        : await engineEdit<Timeline>(
+            "add_filter",
+            {
+              clipId: clip.id,
+              kind: "text",
+              params,
+            },
+            { onError },
+          );
+      if (!updated) return;
+      updated = normalizeTimeline(updated);
+      if (existing && !existing.enabled) {
+        updated = await engineEdit<Timeline>(
+          "set_filter_enabled",
           {
             clipId: clip.id,
             filterId: existing.id,
-            params,
-          },
-          { onError },
-        )
-      : await engineEdit<Timeline>(
-          "add_filter",
-          {
-            clipId: clip.id,
-            kind: "text",
-            params,
+            enabled: true,
           },
           { onError },
         );
-    if (!updated) return;
-    updated = normalizeTimeline(updated);
-    if (existing && !existing.enabled) {
-      updated = await engineEdit<Timeline>(
-        "set_filter_enabled",
-        {
-          clipId: clip.id,
-          filterId: existing.id,
-          enabled: true,
-        },
-        { onError },
+        if (!updated) return;
+        updated = normalizeTimeline(updated);
+      }
+      setTimeline(updated);
+      setSelectedClipId(clip.id);
+      setStatus(
+        existing
+          ? "Title updated — drag to move, corner handles to resize"
+          : "Title added — drag to move, corner handles to resize",
       );
-      if (!updated) return;
-      updated = normalizeTimeline(updated);
-    }
-    setTimeline(updated);
-    setSelectedClipId(clip.id);
-    setStatus(existing ? "Title updated — drag to move, corner handles to resize" : "Title added — drag to move, corner handles to resize");
-  }, []);
+    },
+    [],
+  );
 
   /** Commit monitor text-overlay gestures (drag position / handle resize /
    * double-click inline edit). Preserves the picked style fields. */
@@ -4016,7 +4784,9 @@ function App() {
       const t = monitorText;
       if (!t) return;
       const nextText =
-        typeof patch.text === "string" && patch.text.trim() ? patch.text : t.text;
+        typeof patch.text === "string" && patch.text.trim()
+          ? patch.text
+          : t.text;
       const params = {
         text: nextText,
         size: Math.max(1, Math.min(30, patch.size ?? t.size)),
@@ -4025,7 +4795,9 @@ function App() {
         y: Math.max(-1, Math.min(1, patch.y ?? t.y)),
         box: t.box,
         ...(t.box ? { boxcolor: t.boxcolor } : {}),
-        ...(t.borderw > 0 ? { borderw: t.borderw, bordercolor: t.bordercolor } : {}),
+        ...(t.borderw > 0
+          ? { borderw: t.borderw, bordercolor: t.bordercolor }
+          : {}),
         shadow: t.shadow,
       };
       const next = await engineEdit<Timeline>(
@@ -4194,10 +4966,12 @@ function App() {
         const vol = monitorMutedRef.current
           ? 0
           : Math.min(
-            1,
-            previewVolumeGain((audioClip?.filters ?? []) as FilterInstance[], fade) *
-            monitorVolumeRef.current,
-          );
+              1,
+              previewVolumeGain(
+                (audioClip?.filters ?? []) as FilterInstance[],
+                fade,
+              ) * monitorVolumeRef.current,
+            );
         if (Math.abs(lastAudioVolume.current - vol) > 0.001) {
           audio.volume = vol;
           lastAudioVolume.current = vol;
@@ -4210,14 +4984,33 @@ function App() {
         const vol2 = monitorMutedRef.current
           ? 0
           : Math.min(
-            1,
-            previewVolumeGain((clip2?.filters ?? []) as FilterInstance[], fade2) *
-            monitorVolumeRef.current,
-          );
+              1,
+              previewVolumeGain(
+                (clip2?.filters ?? []) as FilterInstance[],
+                fade2,
+              ) * monitorVolumeRef.current,
+            );
         if (Math.abs(lastAudio2Volume.current - vol2) > 0.001) {
           audio2.volume = vol2;
           lastAudio2Volume.current = vol2;
         }
+      }
+      // Extras layer gets the identical fade × filter-gain × monitor-volume
+      // treatment — otherwise a music bed under a voiceover would ignore its
+      // clip's volume filter and the monitor fader.
+      for (const [clipId, el] of extraAudioPoolRef.current) {
+        const clip3 = audioExtrasRef.current.get(clipId)?.clip ?? null;
+        const fade3 = clip3 ? clipFadeGain(clip3, t) : 1;
+        const vol3 = monitorMutedRef.current
+          ? 0
+          : Math.min(
+              1,
+              previewVolumeGain(
+                (clip3?.filters ?? []) as FilterInstance[],
+                fade3,
+              ) * monitorVolumeRef.current,
+            );
+        if (Math.abs(el.volume - vol3) > 0.001) el.volume = vol3;
       }
     },
     [],
@@ -4260,7 +5053,8 @@ function App() {
         // Land on the committed boundary frame: without this the monitor can
         // stay on the last COMPLETED seek instead of the clip's last frame.
         try {
-          if (!video.seeking) video.currentTime = mediaTimeForClip(clip, end) - shift;
+          if (!video.seeking)
+            video.currentTime = mediaTimeForClip(clip, end) - shift;
         } catch {
           /* metadata not ready */
         }
@@ -4274,7 +5068,10 @@ function App() {
       commitPlayhead(nextPh, false);
       const want = mediaTimeForClip(clip, nextPh) - shift;
       const now = performance.now();
-      if ((!video.seeking || now - lastSeekAt > 600) && Math.abs(video.currentTime - want) >= seekEps) {
+      if (
+        (!video.seeking || now - lastSeekAt > 600) &&
+        Math.abs(video.currentTime - want) >= seekEps
+      ) {
         lastSeekAt = now;
         try {
           video.currentTime = want;
@@ -4308,6 +5105,7 @@ function App() {
       video?.pause();
       audio?.pause();
       audio2Ref.current?.pause();
+      for (const el of extraAudioPoolRef.current.values()) el.pause();
     };
 
     // Gate on playingRef — reverse keeps video.paused true, so !paused is unreliable.
@@ -4356,24 +5154,25 @@ function App() {
       playingRef.current = true;
       setPlaying(true);
       if (timelineAudioSrc && audio) void audio.play().catch(() => undefined);
+      // Third+ sources (music under the video's own audio, voiceover…)
+      // start with the same playhead-aligned positions as the built-ins.
+      syncAudioExtras(tl, curTime);
       return;
     }
 
     if (audioHit && audio && (timelineAudioSrc || previewSrc)) {
       if (audio.paused) void audio.play().catch(() => undefined);
       const audio2 = audio2Ref.current;
-      const audioHit2 = secondAudioAt(timelineRef.current, playheadRef.current, audioHit.clip.id);
+      const audioHit2 = secondAudioAt(
+        timelineRef.current,
+        playheadRef.current,
+        audioHit.clip.id,
+      );
       if (audio2 && audioHit2 && audio2.getAttribute("src")) {
-        const want = Math.max(
-          audioHit2.clip.in_point,
-          Math.min(
-            audioHit2.clip.in_point +
-              (playheadRef.current - audioHit2.clip.start) * clipSpeed(audioHit2.clip),
-            audioHit2.clip.out_point - 0.01,
-          ),
-        );
+        const want = mediaTimeForClip(audioHit2.clip, playheadRef.current);
         try {
-          if (Math.abs(audio2.currentTime - want) > 0.15) audio2.currentTime = want;
+          if (Math.abs(audio2.currentTime - want) > 0.15)
+            audio2.currentTime = want;
         } catch {
           /* ignore */
         }
@@ -4381,6 +5180,7 @@ function App() {
       }
       playingRef.current = true;
       setPlaying(true);
+      syncAudioExtras(tl, playheadRef.current);
       return;
     }
 
@@ -4395,12 +5195,17 @@ function App() {
         audio.pause();
       }
       const audio2 = audio2Ref.current;
-      const audioHit2 = secondAudioAt(timelineRef.current, playheadRef.current, audioHit?.clip.id ?? null);
+      const audioHit2 = secondAudioAt(
+        timelineRef.current,
+        playheadRef.current,
+        audioHit?.clip.id ?? null,
+      );
       if (audio2 && audioHit2 && audio2.getAttribute("src")) {
         if (audio2.paused) void audio2.play().catch(() => undefined);
       } else if (audio2 && !audio2.paused) {
         audio2.pause();
       }
+      syncAudioExtras(tl, playheadRef.current);
     }
   }
 
@@ -4413,6 +5218,7 @@ function App() {
     videoRef.current?.pause();
     audioRef.current?.pause();
     audio2Ref.current?.pause();
+    for (const el of extraAudioPoolRef.current.values()) el.pause();
     shuttleRateRef.current = false;
     if (videoRef.current) setElementRate(videoRef.current, 1);
     if (audioRef.current) setElementRate(audioRef.current, 1);
@@ -4422,7 +5228,9 @@ function App() {
    * Stops playback first — the session would otherwise "play" an empty
    * timeline until its fallback duration. Confirms when clips exist. */
   function clearTimelineAll() {
-    const hasClips = timelineRef.current?.tracks.some((t) => t.clips.length > 0);
+    const hasClips = timelineRef.current?.tracks.some(
+      (t) => t.clips.length > 0,
+    );
     if (hasClips && !window.confirm("Remove every clip from the timeline?")) {
       return;
     }
@@ -4448,9 +5256,13 @@ function App() {
       return;
     }
     stopPlayback();
-    void engineEdit<Timeline>("clear_track", { trackId }, {
-      onError: (e) => setStatus(String(e)),
-    }).then((next) => {
+    void engineEdit<Timeline>(
+      "clear_track",
+      { trackId },
+      {
+        onError: (e) => setStatus(String(e)),
+      },
+    ).then((next) => {
       if (!next) return;
       setTimeline(normalizeTimeline(next));
       setStatus("Cleared all clips from the track");
@@ -4490,11 +5302,14 @@ function App() {
     setPlaying(true);
     audioRef.current?.pause();
     audio2Ref.current?.pause();
+    // Reverse is stepped — no element rolls forward, extras included.
+    for (const el of extraAudioPoolRef.current.values()) el.pause();
     const wall0 = performance.now();
     const ph0 = ph;
     // Media-second threshold (see startReverseStepper): the visible step is in
     // media time, so it scales with the clip speed.
-    const seekEps = (1 / (timelineRef.current?.frame_rate || 30)) * 0.5 * clipSpeed(clip);
+    const seekEps =
+      (1 / (timelineRef.current?.frame_rate || 30)) * 0.5 * clipSpeed(clip);
     let lastSeekAt = 0;
     const step = () => {
       if (!playingRef.current) return;
@@ -4506,7 +5321,10 @@ function App() {
       // a seek wedges (otherwise the granted guard freezes the picture).
       const want = mediaTimeForClip(clip, nextPh) - target.shift;
       const now = performance.now();
-      if ((!video.seeking || now - lastSeekAt > 600) && Math.abs(video.currentTime - want) >= seekEps) {
+      if (
+        (!video.seeking || now - lastSeekAt > 600) &&
+        Math.abs(video.currentTime - want) >= seekEps
+      ) {
         lastSeekAt = now;
         try {
           video.currentTime = want;
@@ -4518,7 +5336,9 @@ function App() {
       if (nextPh <= clip.start + 0.02) {
         // Land on the boundary frame (the last completed seek may be stale).
         try {
-          if (!video.seeking) video.currentTime = mediaTimeForClip(clip, clip.start) - target.shift;
+          if (!video.seeking)
+            video.currentTime =
+              mediaTimeForClip(clip, clip.start) - target.shift;
         } catch {
           /* ignore */
         }
@@ -4564,7 +5384,11 @@ function App() {
       const tl = timelineRef.current;
       const videoHit = tl ? clipAtPlayhead(tl, next, "video") : null;
       const audioHit = tl ? clipAtPlayhead(tl, next, "audio") : null;
-      if (videoHit && videoRef.current && !isImagePath(videoHit.clip.media_path)) {
+      if (
+        videoHit &&
+        videoRef.current &&
+        !isImagePath(videoHit.clip.media_path)
+      ) {
         const video = videoRef.current;
         const target = previewTarget(videoHit.clip);
         const wantSrc = convertFileSrc(target.path);
@@ -4574,7 +5398,8 @@ function App() {
         }
         video.muted = true;
         try {
-          video.currentTime = mediaTimeForClip(videoHit.clip, next) - target.shift;
+          video.currentTime =
+            mediaTimeForClip(videoHit.clip, next) - target.shift;
         } catch {
           /* ignore */
         }
@@ -4591,9 +5416,7 @@ function App() {
         }
         try {
           setMediaRate(audio, audioPreviewRate(audioHit.clip));
-          audio.currentTime =
-            audioHit.clip.in_point +
-            (next - audioHit.clip.start) * clipSpeed(audioHit.clip);
+          audio.currentTime = mediaTimeForClip(audioHit.clip, next);
         } catch {
           /* ignore */
         }
@@ -4609,16 +5432,12 @@ function App() {
             audio2.src = want2Src;
             audio2.load();
           }
-          const want = Math.max(
-            audioHit2.clip.in_point,
-            Math.min(
-              audioHit2.clip.in_point +
-                (next - audioHit2.clip.start) * clipSpeed(audioHit2.clip),
-              audioHit2.clip.out_point - 0.01,
-            ),
-          );
+          const want = mediaTimeForClip(audioHit2.clip, next);
           try {
-            if (audio2.getAttribute("src") && Math.abs(audio2.currentTime - want) > 0.15) {
+            if (
+              audio2.getAttribute("src") &&
+              Math.abs(audio2.currentTime - want) > 0.15
+            ) {
               audio2.currentTime = want;
             }
           } catch {
@@ -4628,6 +5447,7 @@ function App() {
           audio2.pause();
         }
       }
+      syncAudioExtras(tl, next);
       applyPreviewFades(next, videoHit?.clip ?? null, audioHit?.clip ?? null);
     },
     [commitPlayhead, applyPreviewFades],
@@ -4635,7 +5455,8 @@ function App() {
 
   // Pitch preview: set once when clip / pitch params change (not every playhead tick).
   const monitorPitchKey = useMemo(() => {
-    const filters = (audioUnderPlayhead?.clip.filters ?? []) as FilterInstance[];
+    const filters = (audioUnderPlayhead?.clip.filters ??
+      []) as FilterInstance[];
     const pitch = filters.find((f) => f.kind === "pitch" && f.enabled);
     const st =
       pitch && typeof pitch.params?.semitones === "number"
@@ -4649,7 +5470,9 @@ function App() {
     const audio = audioRef.current;
     if (!audio) return;
     // Rate = clip speed × pitch preview (matches the playback loop's owner).
-    const rate = audioUnderPlayhead ? audioPreviewRate(audioUnderPlayhead.clip) : 1;
+    const rate = audioUnderPlayhead
+      ? audioPreviewRate(audioUnderPlayhead.clip)
+      : 1;
     setMediaRate(audio, rate);
   }, [monitorPitchKey, audioUnderPlayhead]);
 
@@ -4673,12 +5496,54 @@ function App() {
   // When timeline structure changes (clip trimmed, split, moved, rate stretched, deleted, undo/redo),
   // immediately resynchronize the monitor video/audio to match the playhead position.
   useEffect(() => {
-    if (!timeline || playingRef.current) return;
+    if (!timeline) return;
     const ph = playheadRef.current;
     const vHit = clipAtPlayhead(timeline, ph, "video");
     const aHit = clipAtPlayhead(timeline, ph, "audio");
     const video = videoRef.current;
     const audio = audioRef.current;
+
+    // A speed or trim edit while playing must re-latch the elements. The
+    // playback loop only notices a rate mismatch on the next presented
+    // frame, and previously this effect skipped the whole session.
+    if (playingRef.current) {
+      if (
+        vHit &&
+        video &&
+        !isImagePath(vHit.clip.media_path) &&
+        !vHit.clip.reverse &&
+        !shuttleRateRef.current
+      ) {
+        setElementRate(video, clipVideoRate(vHit.clip));
+        const target = previewTarget(vHit.clip);
+        const elSrc = video.getAttribute("src");
+        if (elSrc && convertFileSrcSafe(target.path) === elSrc) {
+          const want = mediaTimeForClip(vHit.clip, ph) - target.shift;
+          try {
+            if (!video.seeking && Math.abs(video.currentTime - want) > 0.12) {
+              video.currentTime = want;
+            }
+          } catch {
+            /* metadata not ready */
+          }
+        }
+      }
+      if (aHit && audio?.getAttribute("src")) {
+        const rate = audioPreviewRate(aHit.clip);
+        setMediaRate(audio, rate);
+        if (Math.abs(rate - clipSpeed(aHit.clip)) < 0.02) {
+          const wantA = mediaTimeForClip(aHit.clip, ph);
+          try {
+            if (!audio.seeking && Math.abs(audio.currentTime - wantA) > 0.12) {
+              audio.currentTime = wantA;
+            }
+          } catch {
+            /* metadata not ready */
+          }
+        }
+      }
+      return;
+    }
 
     if (vHit && video && !isImagePath(vHit.clip.media_path)) {
       const target = previewTarget(vHit.clip);
@@ -4702,13 +5567,7 @@ function App() {
 
     if (aHit && audio) {
       setMediaRate(audio, audioPreviewRate(aHit.clip));
-      const wantA = Math.max(
-        aHit.clip.in_point,
-        Math.min(
-          aHit.clip.in_point + (ph - aHit.clip.start) * clipSpeed(aHit.clip),
-          aHit.clip.out_point - 0.01,
-        ),
-      );
+      const wantA = mediaTimeForClip(aHit.clip, ph);
       try {
         if (Math.abs(audio.currentTime - wantA) > 0.05) {
           audio.currentTime = wantA;
@@ -4718,6 +5577,9 @@ function App() {
       }
     }
 
+    // Paused timeline edit: reposition the extras layer too (paused —
+    // playingRef is false here, so elements seek without starting).
+    syncAudioExtras(timeline, ph);
     applyPreviewFades(ph, vHit?.clip ?? null, aHit?.clip ?? null);
   }, [timeline, applyPreviewFades]);
 
@@ -4773,7 +5635,10 @@ function App() {
       } else if ((e.ctrlKey || e.metaKey) && e.key === "z") {
         e.preventDefault();
         void h.onUndo();
-      } else if ((e.ctrlKey || e.metaKey) && (e.key === "y" || (e.shiftKey && e.key === "z"))) {
+      } else if (
+        (e.ctrlKey || e.metaKey) &&
+        (e.key === "y" || (e.shiftKey && e.key === "z"))
+      ) {
         e.preventDefault();
         void h.onRedo();
       } else if ((e.ctrlKey || e.metaKey) && (e.key === "b" || e.key === "B")) {
@@ -4834,9 +5699,12 @@ function App() {
     setTimeline(normalizeTimeline(t));
   }, []);
 
-  const handleRegisterPlayhead = useCallback((fn: ((t: number) => void) | null) => {
-    movePlayheadRef.current = fn;
-  }, []);
+  const handleRegisterPlayhead = useCallback(
+    (fn: ((t: number) => void) | null) => {
+      movePlayheadRef.current = fn;
+    },
+    [],
+  );
 
   if (!boot || !timeline) {
     return (
@@ -4896,7 +5764,9 @@ function App() {
       <EditorShell
         topbar={topbar}
         bin={
-          <div className={`bin-column ${binFilter === "applied" ? "applied-focus" : ""}`}>
+          <div
+            className={`bin-column ${binFilter === "applied" ? "applied-focus" : ""}`}
+          >
             <ProjectBin
               library={library}
               selectedMediaId={selectedMediaId}
@@ -4909,7 +5779,8 @@ function App() {
               onImport={() => void onImport()}
               onAddToTimeline={(item) => void addMediaToTimeline(item)}
               onDropToTimeline={(item, clientX) => {
-                const start = timelineDropRef.current?.(clientX) ?? playheadRef.current;
+                const start =
+                  timelineDropRef.current?.(clientX) ?? playheadRef.current;
                 void addMediaToTimeline(item, start);
               }}
               onDropToClipMonitor={(item) => {
@@ -4942,7 +5813,9 @@ function App() {
                 if (selectedMediaId === item.id) setSelectedMediaId(null);
                 setStatus(`Removed ${item.name} from bin`);
               }}
-              onAdvancedAudio={(item, tab) => openAdvancedAudioForBin(item, tab)}
+              onAdvancedAudio={(item, tab) =>
+                openAdvancedAudioForBin(item, tab)
+              }
               busy={busy}
               dragOver={dragOver}
               effects={FILTERS.filter((e) => {
@@ -4971,6 +5844,16 @@ function App() {
                   params: (f.params ?? {}) as Record<string, unknown>,
                 }))}
                 focusFilterId={focusFilterId}
+                previewClipId={videoUnderPlayhead?.clip.id ?? null}
+                onShowInMonitor={(id) => {
+                  const clip = timeline?.tracks
+                    .flatMap((t) => t.clips)
+                    .find((c) => c.id === id);
+                  if (!clip) return;
+                  seekTimeline(clip.start);
+                  setSelectedClipId(id);
+                  setStatus(`Monitor parked on ${fileName(clip.media_path)}`);
+                }}
                 fill
                 onUpdate={(id, params, replace) =>
                   void updateFilterParams(id, params, replace === true)
@@ -5001,6 +5884,7 @@ function App() {
             aspect={previewAspect}
             onAspect={setPreviewAspect}
             videoRef={videoRef}
+            onBindVideoSlot={bindVideoSlot}
             shadowVideoRef={shadowVideoRef}
             imageRef={monitorImageRef}
             previewIsImage={previewIsImage}
@@ -5011,11 +5895,11 @@ function App() {
             transformParams={
               monitorTransform
                 ? {
-                  x: monitorTransform.x,
-                  y: monitorTransform.y,
-                  scale: monitorTransform.scale,
-                  rotation: monitorTransform.rotation,
-                }
+                    x: monitorTransform.x,
+                    y: monitorTransform.y,
+                    scale: monitorTransform.scale,
+                    rotation: monitorTransform.rotation,
+                  }
                 : null
             }
             transformActive={!cropTool}
@@ -5046,28 +5930,30 @@ function App() {
             onCropTool={(on) => {
               // Crop is a main-preview tool: select the clip under the
               // playhead so the crop acts on what the monitor shows.
-              if (on && videoUnderPlayhead && selectedClipId !== videoUnderPlayhead.clip.id) {
+              if (
+                on &&
+                videoUnderPlayhead &&
+                selectedClipId !== videoUnderPlayhead.clip.id
+              ) {
                 setSelectedClipId(videoUnderPlayhead.clip.id);
               }
               setCropTool(on);
             }}
-            cropDraft={
-              (() => {
-                // Crop always targets the MAIN clip under the playhead — the
-                // visual the crop box is drawn over — never a selected overlay.
-                const c = videoUnderPlayhead?.clip.filters?.find(
-                  (f) => f.kind === "crop" && f.enabled,
-                );
-                if (!c?.params) return null;
-                const p = c.params as Record<string, number>;
-                return {
-                  left: p.left ?? 0,
-                  top: p.top ?? 0,
-                  right: p.right ?? 0,
-                  bottom: p.bottom ?? 0,
-                };
-              })()
-            }
+            cropDraft={(() => {
+              // Crop always targets the MAIN clip under the playhead — the
+              // visual the crop box is drawn over — never a selected overlay.
+              const c = videoUnderPlayhead?.clip.filters?.find(
+                (f) => f.kind === "crop" && f.enabled,
+              );
+              if (!c?.params) return null;
+              const p = c.params as Record<string, number>;
+              return {
+                left: p.left ?? 0,
+                top: p.top ?? 0,
+                right: p.right ?? 0,
+                bottom: p.bottom ?? 0,
+              };
+            })()}
             onCropCommit={(crop) => void commitCrop(crop)}
             onEyedropColor={(hex) => {
               // Only reachable while the BG Key chroma mode is open (the
@@ -5080,7 +5966,12 @@ function App() {
             magicClip={magicTarget?.clip ?? null}
             magicBusy={magicBusy}
             magicStatus={
-              magicStatus ?? (magicStale ? "Settings changed — press ✨ Remove to re-render." : null)
+              magicStatus ??
+              (magicApplying
+                ? "Applying your changes…"
+                : magicStale
+                  ? "Settings changed — press ✨ Remove to re-render."
+                  : null)
             }
             onMagicCommit={commitMagic}
             onMagicParamChange={(patch) => void upsertMagicParams(patch)}
@@ -5152,7 +6043,9 @@ function App() {
             onAddMediaPath={(path, start, label) =>
               void addMediaPathToTimeline(path, start, label)
             }
-            onAdvancedAudio={(clipId, tab) => openAdvancedAudioForClip(clipId, tab)}
+            onAdvancedAudio={(clipId, tab) =>
+              openAdvancedAudioForClip(clipId, tab)
+            }
             onAdvancedVideo={(clipId) => openAdvancedVideoForClip(clipId)}
             onClearTimeline={clearTimelineAll}
             onClearTrack={clearTrackClips}
@@ -5164,10 +6057,12 @@ function App() {
           target={advancedAudio}
           onClose={() => setAdvancedAudio(null)}
           onSetFades={(fi, fo) => {
-            if (advancedAudio.clipId) void setAudioFades(advancedAudio.clipId, fi, fo);
+            if (advancedAudio.clipId)
+              void setAudioFades(advancedAudio.clipId, fi, fo);
           }}
           onSetVolume={(gain) => {
-            if (advancedAudio.clipId) void ensureVolumeGain(advancedAudio.clipId, gain);
+            if (advancedAudio.clipId)
+              void ensureVolumeGain(advancedAudio.clipId, gain);
           }}
           onApplyEffect={(kind, params) => {
             if (!advancedAudio.clipId) return Promise.resolve();
@@ -5178,7 +6073,8 @@ function App() {
             return removeEffectByKind(advancedAudio.clipId, kind);
           }}
           onCutSelection={(a, b) => {
-            if (advancedAudio.clipId) void cutAudioSelection(advancedAudio.clipId, a, b);
+            if (advancedAudio.clipId)
+              void cutAudioSelection(advancedAudio.clipId, a, b);
           }}
           onStatus={setStatus}
         />
@@ -5188,7 +6084,8 @@ function App() {
           target={advancedVideo}
           onClose={() => setAdvancedVideo(null)}
           onSetFades={(fi, fo) => {
-            if (advancedVideo.clipId) void setAudioFades(advancedVideo.clipId, fi, fo);
+            if (advancedVideo.clipId)
+              void setAudioFades(advancedVideo.clipId, fi, fo);
           }}
           onSetReverse={(rev) => {
             if (!advancedVideo.clipId) return Promise.resolve();
@@ -5237,40 +6134,38 @@ function App() {
               ? fileName(exportSource)
               : null
         }
-        sourceInfo={
-          (() => {
-            if (hasTimelineClips && timeline) {
-              const fromLibrary =
-                selectedMedia ??
-                library.find((m) =>
-                  timeline.tracks.some((t) =>
-                    t.clips.some(
-                      (c) =>
-                        c.media_path === m.path ||
-                        fileName(c.media_path) === fileName(m.path),
-                    ),
+        sourceInfo={(() => {
+          if (hasTimelineClips && timeline) {
+            const fromLibrary =
+              selectedMedia ??
+              library.find((m) =>
+                timeline.tracks.some((t) =>
+                  t.clips.some(
+                    (c) =>
+                      c.media_path === m.path ||
+                      fileName(c.media_path) === fileName(m.path),
                   ),
-                ) ??
-                null;
-              return {
-                width: fromLibrary?.width || timeline.width || 1920,
-                height: fromLibrary?.height || timeline.height || 1080,
-                frameRate: fromLibrary?.frame_rate || timeline.frame_rate || 30,
-                duration: projectDuration,
-              };
-            }
-            const item =
-              library.find((m) => m.path === exportSource) ??
-              (selectedMedia?.path === exportSource ? selectedMedia : null);
-            if (!item || !item.has_video) return null;
+                ),
+              ) ??
+              null;
             return {
-              width: item.width,
-              height: item.height,
-              frameRate: item.frame_rate,
-              duration: item.duration,
+              width: fromLibrary?.width || timeline.width || 1920,
+              height: fromLibrary?.height || timeline.height || 1080,
+              frameRate: fromLibrary?.frame_rate || timeline.frame_rate || 30,
+              duration: projectDuration,
             };
-          })()
-        }
+          }
+          const item =
+            library.find((m) => m.path === exportSource) ??
+            (selectedMedia?.path === exportSource ? selectedMedia : null);
+          if (!item || !item.has_video) return null;
+          return {
+            width: item.width,
+            height: item.height,
+            frameRate: item.frame_rate,
+            duration: item.duration,
+          };
+        })()}
         tier={boot.policy.tier}
         preferHw={boot.policy.prefer_hw_encode}
         previewAspect={previewAspect}

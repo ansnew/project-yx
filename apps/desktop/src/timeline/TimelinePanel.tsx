@@ -38,7 +38,12 @@ import {
   type TimelineMarker,
   type TimelineTool,
 } from "./types";
-import { isCurrent, lastEngineTimeline, nextSeq, recordEngine } from "./engineSync";
+import {
+  isCurrent,
+  lastEngineTimeline,
+  nextSeq,
+  recordEngine,
+} from "./engineSync";
 import { useTimelineView } from "./useTimelineView";
 import "./timeline.css";
 
@@ -87,7 +92,10 @@ type Props = {
   /** Place a file path (e.g. saved voiceover) at a timeline position. */
   onAddMediaPath?: (path: string, start: number, label: string) => void;
   library?: LibraryItem[];
-  onAdvancedAudio?: (clipId: string, tab?: "overview" | "waveform" | "effects") => void;
+  onAdvancedAudio?: (
+    clipId: string,
+    tab?: "overview" | "waveform" | "effects",
+  ) => void;
   onAdvancedVideo?: (clipId: string) => void;
   /** Remove every clip from every track (one undo step; stops playback). */
   onClearTimeline?: () => void;
@@ -146,8 +154,14 @@ export function TimelinePanel({
       out_point: number;
     };
   } | null>(null);
-  /** Live voiceover recording: grows a red region at the playhead. */
-  const [voiceRec, setVoiceRec] = useState<{ wallStart: number } | null>(null);
+  /** Live voiceover recording: grows a red region anchored at `startT` — the
+   * position where the take began. The finished clip is placed at the same
+   * spot, so the visual and the result always agree even if the playhead
+   * moves (playback / scrubbing) during the take. */
+  const [voiceRec, setVoiceRec] = useState<{
+    wallStart: number;
+    startT: number;
+  } | null>(null);
   const recWrapRef = useRef<HTMLDivElement | null>(null);
   const recBarRef = useRef<HTMLDivElement | null>(null);
   const recLabelRef = useRef<HTMLSpanElement | null>(null);
@@ -242,7 +256,8 @@ export function TimelinePanel({
           }
         }
         const libItem =
-          libIndex.get(clip.media_path) ?? libIndex.get(fileName(clip.media_path));
+          libIndex.get(clip.media_path) ??
+          libIndex.get(fileName(clip.media_path));
         // Stills and GIFs loop at export, so their timeline length is not
         // capped by the probed (near-zero) image duration.
         const stillVisual = isImagePath(clip.media_path);
@@ -395,7 +410,8 @@ export function TimelinePanel({
         else onStatus(msg);
         // The engine rejected the command — roll back any optimistic update
         // so the GUI never keeps showing a position the engine refused.
-        const engineTl = lastEngineTimeline(); if (engineTl) onTimeline(engineTl);
+        const engineTl = lastEngineTimeline();
+        if (engineTl) onTimeline(engineTl);
         return null;
       }
     },
@@ -442,7 +458,9 @@ export function TimelinePanel({
         case "move": {
           const seq = nextSeq();
           const targetTrackId = action.targetTrackId ?? null;
-          const crossTrack = Boolean(targetTrackId && srcTrackId && targetTrackId !== srcTrackId);
+          const crossTrack = Boolean(
+            targetTrackId && srcTrackId && targetTrackId !== srcTrackId,
+          );
           if (crossTrack) {
             // Optimistic: relocate the dragged clip; the backend response
             // (with linked-pair track mapping) replaces the state right after.
@@ -451,15 +469,23 @@ export function TimelinePanel({
               tracks: tl.tracks.map((t) => {
                 if (t.id !== srcTrackId && t.id !== targetTrackId) return t;
                 let clips = t.clips;
-                if (t.id === srcTrackId) clips = clips.filter((c) => c.id !== clip.id);
-                if (t.id === targetTrackId) clips = [...clips, { ...clip, start: action.newStart }];
-                return { ...t, clips: [...clips].sort((a, b) => a.start - b.start) };
+                if (t.id === srcTrackId)
+                  clips = clips.filter((c) => c.id !== clip.id);
+                if (t.id === targetTrackId)
+                  clips = [...clips, { ...clip, start: action.newStart }];
+                return {
+                  ...t,
+                  clips: [...clips].sort((a, b) => a.start - b.start),
+                };
               }),
             });
           } else {
             // Same-track: optimistic update removes drop snap-back.
             onTimeline(
-              optimisticUpdate(tl, targetIds, (c) => ({ ...c, start: action.newStart })),
+              optimisticUpdate(tl, targetIds, (c) => ({
+                ...c,
+                start: action.newStart,
+              })),
             );
           }
           try {
@@ -481,7 +507,8 @@ export function TimelinePanel({
             onStatus(String(e));
             // Roll back the optimistic update — the engine refused the move,
             // so the clip must not keep sitting at the dropped position.
-            const engineTl = lastEngineTimeline(); if (engineTl) onTimeline(engineTl);
+            const engineTl = lastEngineTimeline();
+            if (engineTl) onTimeline(engineTl);
           } finally {
             setDragPreview(null);
           }
@@ -717,13 +744,15 @@ export function TimelinePanel({
       const tl = timelineRef.current;
       const lane = el?.closest(".tl-lane") as HTMLElement | null;
       const hoverId = lane?.dataset.trackId ?? null;
-      const hoverTrack = hoverId ? tl.tracks.find((t) => t.id === hoverId) : null;
+      const hoverTrack = hoverId
+        ? tl.tracks.find((t) => t.id === hoverId)
+        : null;
       const track =
         hoverTrack && !hoverTrack.hidden
           ? hoverTrack
-          : tl.tracks.find((t) => t.kind === preferKind && !t.hidden) ??
-          tl.tracks.find((t) => !t.hidden) ??
-          tl.tracks[0];
+          : (tl.tracks.find((t) => t.kind === preferKind && !t.hidden) ??
+            tl.tracks.find((t) => !t.hidden) ??
+            tl.tracks[0]);
       if (!track) {
         setBinDropPreview(null);
         return;
@@ -804,7 +833,10 @@ export function TimelinePanel({
     [tool, onSeek],
   );
 
-  function beginSpacerDrag(e: React.PointerEvent<HTMLDivElement>, trackId: string | null) {
+  function beginSpacerDrag(
+    e: React.PointerEvent<HTMLDivElement>,
+    trackId: string | null,
+  ) {
     if (tool !== "spacer") return;
     e.preventDefault();
     e.stopPropagation();
@@ -889,7 +921,10 @@ export function TimelinePanel({
 
   const handleRulerContext = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
-      openContext(e, { kind: "ruler", at: timeFromClientXRef.current(e.clientX) });
+      openContext(e, {
+        kind: "ruler",
+        at: timeFromClientXRef.current(e.clientX),
+      });
     },
     [openContext],
   );
@@ -910,7 +945,13 @@ export function TimelinePanel({
 
   const handleTrackContext = useCallback(
     (
-      track: { id: string; kind: "video" | "audio"; muted: boolean; locked: boolean; hidden?: boolean },
+      track: {
+        id: string;
+        kind: "video" | "audio";
+        muted: boolean;
+        locked: boolean;
+        hidden?: boolean;
+      },
       canDelete: boolean,
     ) =>
       (e: React.MouseEvent) => {
@@ -974,9 +1015,12 @@ export function TimelinePanel({
    * The selected clip is always rendered (it may be mid-drag near an edge). */
   const CULL_MARGIN_PX = 480;
   const visibleFromT = (viewport.left - CULL_MARGIN_PX) / view.pxPerSec;
-  const visibleToT = (viewport.left + viewport.width + CULL_MARGIN_PX) / view.pxPerSec;
+  const visibleToT =
+    (viewport.left + viewport.width + CULL_MARGIN_PX) / view.pxPerSec;
 
-  /* Live voiceover recording region on the first audio lane. */
+  /* Live voiceover recording region on the first audio lane. The bar is
+     anchored at the take's START position — the same position the finished
+     clip will be placed at — and simply grows right with wall-clock time. */
   useEffect(() => {
     if (!voiceRec) return;
     const canvas = scrollerRef.current?.querySelector(".tl-canvas") ?? null;
@@ -996,7 +1040,7 @@ export function TimelinePanel({
       raf = requestAnimationFrame(tick);
       const pps = viewRef.current.pxPerSec;
       const elapsed = (performance.now() - voiceRec.wallStart) / 1000;
-      const x = playheadRef.current * pps;
+      const x = voiceRec.startT * pps;
       const bar = recBarRef.current;
       if (bar) {
         bar.style.left = `${x}px`;
@@ -1021,11 +1065,15 @@ export function TimelinePanel({
 
   /* Linked-partner live preview: only the partner clip re-renders. */
   const handleLiveDrag = useCallback(
-    (phase: "start" | "move" | "end", clipId: string, draft: {
-      start: number;
-      in_point: number;
-      out_point: number;
-    }) => {
+    (
+      phase: "start" | "move" | "end",
+      clipId: string,
+      draft: {
+        start: number;
+        in_point: number;
+        out_point: number;
+      },
+    ) => {
       if (phase === "end") {
         // ALWAYS clear the preview on gesture end — including no-op drags
         // and simple clicks (pointerdown already set an "origin" preview).
@@ -1080,7 +1128,11 @@ export function TimelinePanel({
             void run("unlink_clip", { clipId: selectedClip.id }, "Unlinked");
             return;
           }
-          const partner = findLinkPartner(timeline, selectedClip, playheadRef.current);
+          const partner = findLinkPartner(
+            timeline,
+            selectedClip,
+            playheadRef.current,
+          );
           if (!partner) {
             onStatus("No audio/video partner found to link");
             return;
@@ -1104,16 +1156,16 @@ export function TimelinePanel({
           const ph = playheadRef.current;
           const clip =
             selectedClip &&
-              ph > selectedClip.start &&
-              ph < selectedClip.start + clipTimelineDuration(selectedClip)
+            ph > selectedClip.start &&
+            ph < selectedClip.start + clipTimelineDuration(selectedClip)
               ? selectedClip
               : timeline.tracks
-                .flatMap((t) => t.clips.map((c) => ({ track: t, clip: c })))
-                .find(({ track, clip: c }) => {
-                  if (track.locked) return false;
-                  const end = c.start + clipTimelineDuration(c);
-                  return ph > c.start && ph < end;
-                })?.clip;
+                  .flatMap((t) => t.clips.map((c) => ({ track: t, clip: c })))
+                  .find(({ track, clip: c }) => {
+                    if (track.locked) return false;
+                    const end = c.start + clipTimelineDuration(c);
+                    return ph > c.start && ph < end;
+                  })?.clip;
           if (!clip) {
             onStatus("Playhead must be inside a clip");
             return;
@@ -1146,48 +1198,77 @@ export function TimelinePanel({
         }}
         onZoomOut={() => {
           view.zoomOut();
-          onStatus(`Zoom ${Math.max(view.minPxPerSec, view.pxPerSec / 1.25).toFixed(1)} px/s`);
+          onStatus(
+            `Zoom ${Math.max(view.minPxPerSec, view.pxPerSec / 1.25).toFixed(1)} px/s`,
+          );
         }}
         onZoomFit={doZoomFit}
-        onAddVideoTrack={() => void run("add_track", { kind: "video" }, "Video track added")}
-        onAddAudioTrack={() => void run("add_track", { kind: "audio" }, "Audio track added")}
+        onAddVideoTrack={() =>
+          void run("add_track", { kind: "video" }, "Video track added")
+        }
+        onAddAudioTrack={() =>
+          void run("add_track", { kind: "audio" }, "Audio track added")
+        }
         pxPerSec={view.pxPerSec}
         voiceover={
           <>
             <VoiceoverButton
               onStatus={onStatus}
+              getPlayhead={() => playheadRef.current}
               onRecordingChange={(rec) =>
-                setVoiceRec(rec ? { wallStart: performance.now() } : null)
+                setVoiceRec(
+                  rec
+                    ? {
+                        wallStart: performance.now(),
+                        startT: playheadRef.current,
+                      }
+                    : null,
+                )
               }
-              onSaved={(path) => {
+              onSaved={(path, startAt) => {
+                // Place the take where it STARTED, not where the playhead
+                // happens to be when the user presses stop.
                 onAddMediaPath?.(
                   path,
-                  playheadRef.current,
-                  `Voiceover added at ${formatTime(playheadRef.current)}`,
+                  startAt,
+                  `Voiceover added at ${formatTime(startAt)}`,
                 );
                 // Bring the fresh clip into view.
                 const sc = scrollerRef.current;
                 if (sc) {
-                  const x = playheadRef.current * viewRef.current.pxPerSec;
-                  if (x < sc.scrollLeft + 80 || x > sc.scrollLeft + sc.clientWidth - 160) {
-                    sc.scrollTo({ left: Math.max(0, x - sc.clientWidth * 0.4), behavior: "smooth" });
+                  const x = startAt * viewRef.current.pxPerSec;
+                  if (
+                    x < sc.scrollLeft + 80 ||
+                    x > sc.scrollLeft + sc.clientWidth - 160
+                  ) {
+                    sc.scrollTo({
+                      left: Math.max(0, x - sc.clientWidth * 0.4),
+                      behavior: "smooth",
+                    });
                   }
                 }
               }}
             />
             <ScreenRecorderButton
               onStatus={onStatus}
-              onSaved={(path) => {
+              getPlayhead={() => playheadRef.current}
+              onSaved={(path, startAt) => {
                 onAddMediaPath?.(
                   path,
-                  playheadRef.current,
-                  `Screen recording added at ${formatTime(playheadRef.current)}`,
+                  startAt,
+                  `Screen recording added at ${formatTime(startAt)}`,
                 );
                 const sc = scrollerRef.current;
                 if (sc) {
-                  const x = playheadRef.current * viewRef.current.pxPerSec;
-                  if (x < sc.scrollLeft + 80 || x > sc.scrollLeft + sc.clientWidth - 160) {
-                    sc.scrollTo({ left: Math.max(0, x - sc.clientWidth * 0.4), behavior: "smooth" });
+                  const x = startAt * viewRef.current.pxPerSec;
+                  if (
+                    x < sc.scrollLeft + 80 ||
+                    x > sc.scrollLeft + sc.clientWidth - 160
+                  ) {
+                    sc.scrollTo({
+                      left: Math.max(0, x - sc.clientWidth * 0.4),
+                      behavior: "smooth",
+                    });
                   }
                 }
               }}
@@ -1205,7 +1286,9 @@ export function TimelinePanel({
         <div className="tl-headers">
           <div className="tl-corner" />
           {displayTracks.map((track) => {
-            const sameKind = timeline.tracks.filter((t) => t.kind === track.kind).length;
+            const sameKind = timeline.tracks.filter(
+              (t) => t.kind === track.kind,
+            ).length;
             return (
               <TrackHeaderMemo
                 key={track.id}
@@ -1242,9 +1325,16 @@ export function TimelinePanel({
                   ) {
                     return;
                   }
-                  void run("remove_track", { trackId: track.id }, `Deleted ${track.name}`);
+                  void run(
+                    "remove_track",
+                    { trackId: track.id },
+                    `Deleted ${track.name}`,
+                  );
                 }}
-                onContextMenu={handleTrackContext(track, sameKind > 1 && !track.locked)}
+                onContextMenu={handleTrackContext(
+                  track,
+                  sameKind > 1 && !track.locked,
+                )}
               />
             );
           })}
@@ -1320,7 +1410,10 @@ export function TimelinePanel({
                   style={{ height: h }}
                   onClick={onLanePointer}
                   onPointerDown={(e) => {
-                    if (tool === "spacer" && !(e.target as HTMLElement).closest(".tl-clip")) {
+                    if (
+                      tool === "spacer" &&
+                      !(e.target as HTMLElement).closest(".tl-clip")
+                    ) {
                       beginSpacerDrag(e, track.id);
                       return;
                     }
@@ -1335,14 +1428,20 @@ export function TimelinePanel({
                         left: view.timeToX(binDropPreview.start),
                         width: Math.max(
                           12,
-                          view.timeToX(Math.max(0.05, binDropPreview.item.duration)),
+                          view.timeToX(
+                            Math.max(0.05, binDropPreview.item.duration),
+                          ),
                         ),
                       }}
                       aria-hidden
                     >
                       <div className="tl-clip-body">
-                        <span className="tl-clip-name">{binDropPreview.item.name}</span>
-                        <small>{formatTime(binDropPreview.item.duration)}</small>
+                        <span className="tl-clip-name">
+                          {binDropPreview.item.name}
+                        </span>
+                        <small>
+                          {formatTime(binDropPreview.item.duration)}
+                        </small>
                       </div>
                     </div>
                   )}
@@ -1366,6 +1465,7 @@ export function TimelinePanel({
                         obstacles={info?.obstacles}
                         anchors={snapAnchors}
                         editMode={timeline.edit_mode ?? "normal"}
+                        frameRate={timeline.frame_rate}
                         maxMediaDuration={info?.maxMediaDuration ?? Infinity}
                         onSelect={onSelectClip}
                         onEdit={editClip}
@@ -1413,17 +1513,22 @@ export function TimelinePanel({
               onSelectClip(ctxMenu.target.clipId);
             }
             const clipId =
-              ctxMenu.target.kind === "clip" ? ctxMenu.target.clipId : selectedClipId;
+              ctxMenu.target.kind === "clip"
+                ? ctxMenu.target.clipId
+                : selectedClipId;
             if (!clipId) return;
             const clip =
               ctxMenu.target.kind === "clip"
                 ? timeline.tracks
-                  .flatMap((tr) => tr.clips)
-                  .find((c) => c.id === clipId)
+                    .flatMap((tr) => tr.clips)
+                    .find((c) => c.id === clipId)
                 : selectedClip;
             if (!clip) return;
             const end = clip.start + clipTimelineDuration(clip);
-            if (playheadRef.current <= clip.start || playheadRef.current >= end) {
+            if (
+              playheadRef.current <= clip.start ||
+              playheadRef.current >= end
+            ) {
               onStatus("Playhead must be inside the clip");
               return;
             }
@@ -1460,7 +1565,11 @@ export function TimelinePanel({
               void run("unlink_clip", { clipId }, "Unlinked");
               return;
             }
-            const partner = findLinkPartner(timeline, clip, playheadRef.current);
+            const partner = findLinkPartner(
+              timeline,
+              clip,
+              playheadRef.current,
+            );
             if (!partner) {
               onStatus("No audio/video partner found to link");
               return;
@@ -1494,10 +1603,12 @@ export function TimelinePanel({
           }}
           onSeek={onSeek}
           onSetZoneIn={() => {
-            if (ctxMenu.target.kind === "ruler") void setZoneAt("in", ctxMenu.target.at);
+            if (ctxMenu.target.kind === "ruler")
+              void setZoneAt("in", ctxMenu.target.at);
           }}
           onSetZoneOut={() => {
-            if (ctxMenu.target.kind === "ruler") void setZoneAt("out", ctxMenu.target.at);
+            if (ctxMenu.target.kind === "ruler")
+              void setZoneAt("out", ctxMenu.target.at);
           }}
           onAddMarker={() => {
             const at =
@@ -1514,12 +1625,18 @@ export function TimelinePanel({
               `Marker @ ${formatTime(at)}`,
             );
           }}
-          onAddVideoTrack={() => void run("add_track", { kind: "video" }, "Video track added")}
-          onAddAudioTrack={() => void run("add_track", { kind: "audio" }, "Audio track added")}
+          onAddVideoTrack={() =>
+            void run("add_track", { kind: "video" }, "Video track added")
+          }
+          onAddAudioTrack={() =>
+            void run("add_track", { kind: "audio" }, "Audio track added")
+          }
           onRemoveTrack={(trackId) => {
             const track = timeline.tracks.find((tr) => tr.id === trackId);
             if (!track) return;
-            const sameKind = timeline.tracks.filter((tr) => tr.kind === track.kind).length;
+            const sameKind = timeline.tracks.filter(
+              (tr) => tr.kind === track.kind,
+            ).length;
             if (sameKind <= 1) {
               onStatus(`Keep at least one ${track.kind} track`);
               return;
@@ -1563,10 +1680,12 @@ export function TimelinePanel({
 /** Memoized header: skip re-render unless the track data itself changed. */
 const TrackHeaderMemo = memo(
   TrackHeader,
-  (a, b) => a.track === b.track && a.height === b.height && a.canDelete === b.canDelete,
+  (a, b) =>
+    a.track === b.track && a.height === b.height && a.canDelete === b.canDelete,
 );
 
-const TimelineStatusBarMemo = memo(TimelineStatusBar);type RulerProps = {
+const TimelineStatusBarMemo = memo(TimelineStatusBar);
+type RulerProps = {
   pxPerSec: number;
   totalDuration: number;
   zoneLeft: number | null;
@@ -1737,7 +1856,8 @@ function rulerTicks(
   const targetPx = 100;
   const rawStep = targetPx / Math.max(0.01, pxPerSec);
   const nice = [
-    0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600,
+    0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900,
+    1800, 3600,
   ];
   let step = nice[nice.length - 1];
   for (const n of nice) {
@@ -1751,7 +1871,13 @@ function rulerTicks(
   let minorDivisions = 5;
   if (step === 1 || step === 2 || step === 10 || step === 60) {
     minorDivisions = 10;
-  } else if (step === 0.5 || step === 0.2 || step === 0.1 || step === 15 || step === 30) {
+  } else if (
+    step === 0.5 ||
+    step === 0.2 ||
+    step === 0.1 ||
+    step === 15 ||
+    step === 30
+  ) {
     minorDivisions = 5;
   } else {
     minorDivisions = 4;
@@ -1802,7 +1928,13 @@ function rulerTicks(
     const major = isMajor(rounded);
     const medium = !major && isMedium(rounded);
     const minor = !major && !medium && isMinor(rounded);
-    const kind: RulerTickKind = major ? "major" : medium ? "medium" : minor ? "minor" : "micro";
+    const kind: RulerTickKind = major
+      ? "major"
+      : medium
+        ? "medium"
+        : minor
+          ? "minor"
+          : "micro";
     ticks.push({
       t: rounded,
       kind,

@@ -124,7 +124,7 @@ export const EFFECT_CATALOG: {
       heavy: true,
       roles: ["video"],
       category: "Magic",
-      params: ["brushSize", "feather", "expand", "trackingAccuracy", "removalStrength"],
+      params: ["brushSize", "feather", "expand", "trackingAccuracy", "removalStrength", "engine"],
     },
     {
       id: "blurregion",
@@ -249,11 +249,23 @@ export function defaultParams(kind: string): Record<string, unknown> {
         anchorTime: 0,
         brushSize: 0.025,
         feather: 0.008,
-        expand: 0.004,
+        expand: 0.010,
         trackingAccuracy: "medium",
         removalStrength: 100,
         scopeIn: 0,
         scopeOut: 0,
+        // The one-click menu choice. "auto" = best available (AI when the model
+        // is installed, else the smart blur). The Rust engine expands this into
+        // `engine` + `restorationStrategy`; an empty string means "no shortcut —
+        // honour the explicit knobs", which is what advanced edits set.
+        removalMode: "auto",
+        engine: "builtin_cpu",
+        restorationStrategy: "blur",
+        // Operation: "remove" (background reconstruction) or "recolor" (in-mask
+        // color transform). The Recolor operation keeps every recommended
+        // removal option available — they simply don't apply while recoloring.
+        operation: "remove",
+        colorOp: null,
         status: "idle",
         renderKey: "",
         resultPath: "",
@@ -602,9 +614,127 @@ export type MagicStroke = {
   /** Brush radius as a fraction of frame height. */
   radius: number;
   erase?: boolean;
+  /** Axis-aligned rectangle [x, y, w, h] in normalized source coords. When
+   * present the stroke is rasterized as a filled box instead of a polyline
+   * (the Rectangle mask tool). Matches the Rust engine's `Option<[f64; 4]>`. */
+  rect?: [number, number, number, number];
 };
 
 export type MagicKeyframe = { t: number; dx: number; dy: number; manual?: boolean };
+
+/** One inpainting engine offered in the Magic Remove panel. */
+export type MagicEngineInfo = {
+  /** Canonical engine id (e.g. "lama", "builtin_cpu"). */
+  id: string;
+  /** Human label shown in the dropdown. */
+  label: string;
+  /** True when the engine can run right now (model present, CPU supported). */
+  ready: boolean;
+  /** Why the engine is unavailable (empty when `ready`). */
+  message: string;
+  /** Optional default download URL for this engine's model. Empty unless an
+   * operator configured `YX_LAMA_MODEL_URL` — enables one-click install. */
+  downloadUrl: string;
+};
+
+/** Offline report of engine availability — never contacts the network. */
+export type MagicEngineStatus = {
+  /** Engine used when the effect has no explicit choice. */
+  default: string;
+  /** Every engine the panel can offer. */
+  engines: MagicEngineInfo[];
+  /** Where the LaMa weights are expected (so the user can drop them in). */
+  modelDir: string;
+  /** Short summary of the CPU budget this machine was given. */
+  settings: string;
+};
+
+/* ---------------------------------------------------------------------- */
+/* Magic Removal — the simple menu                                          */
+/* ---------------------------------------------------------------------- */
+
+/** The one-click "Magic Removal" menu choice. Mirrors `MagicRemovalMode` in
+ * `crates/yx-media/src/magic.rs`: exactly three options, and nothing else. */
+export type MagicRemovalMode = "auto" | "blur" | "ai";
+
+/** The menu, in display order. `auto` leads because it is the option a
+ * non-technical user should press without having to understand engines. */
+export const MAGIC_REMOVAL_MODES: {
+  id: MagicRemovalMode;
+  label: string;
+  badge: string;
+  hint: string;
+}[] = [
+  {
+    id: "auto",
+    label: "Auto",
+    badge: "recommended",
+    hint: "Best available result. Uses the AI remover when the model is installed, otherwise the smart blur.",
+  },
+  {
+    id: "blur",
+    label: "Smart Blur",
+    badge: "instant",
+    hint: "Blends the logo area into the footage around it. Instant, no download, and it can never flicker.",
+  },
+  {
+    id: "ai",
+    label: "AI Erase",
+    badge: "best quality",
+    hint: "AI rebuilds the background and removes the logo completely. Needs the AI model; falls back if it is missing.",
+  },
+];
+
+/** Expand a menu choice into the engine + restoration strategy the render path
+ * uses.
+ *
+ * Pure mirror of `resolve_removal_mode` in Rust. Keep the two in step: the
+ * panel shows the user what these resolve to, and a mismatch would mean the
+ * panel describing a render the engine does not actually perform. */
+export function resolveRemovalMode(
+  mode: MagicRemovalMode,
+  lamaReady: boolean,
+): { engine: string; restorationStrategy: string; aiActive: boolean } {
+  switch (mode) {
+    case "blur":
+      return {
+        engine: "builtin_cpu",
+        restorationStrategy: "blur",
+        aiActive: false,
+      };
+    case "ai":
+      // Requested unconditionally: if the model is absent the renderer says so
+      // and degrades, which is the honest behaviour for a button labelled "AI".
+      return {
+        engine: "lama",
+        restorationStrategy: "ai",
+        aiActive: lamaReady,
+      };
+    case "auto":
+    default:
+      return lamaReady
+        ? { engine: "lama", restorationStrategy: "ai", aiActive: true }
+        : {
+            engine: "builtin_cpu",
+            restorationStrategy: "blur",
+            aiActive: false,
+          };
+  }
+}
+
+/** Normalise whatever is stored in the params into a menu choice. Anything
+ * unrecognised (including the empty string an advanced edit writes) reads as
+ * "auto" so the simple menu always has a selection to show. */
+export function normalizeRemovalMode(value: unknown): MagicRemovalMode {
+  return value === "blur" || value === "ai" || value === "auto" ? value : "auto";
+}
+
+/** True when the params came from an explicit advanced edit rather than the
+ * simple menu — the menu then shows the derived choice but the engine knobs
+ * are what actually run. */
+export function isAdvancedMagicMode(params: Record<string, unknown> | null | undefined): boolean {
+  return params?.removalMode === "";
+}
 
 /** Find the enabled Magic Remove filter on a clip. */
 export function findMagicRemove(
@@ -613,17 +743,89 @@ export function findMagicRemove(
   return filters?.find((f) => f.kind === "magicremove" && f.enabled);
 }
 
+/** Bump together with `magic_vN` in `crates/yx-media/src/magic.rs`.
+ *
+ * Both this and the Rust cache hash decide whether an existing sidecar is
+ * still valid. Neither keys on the algorithm itself, so ANY change to how
+ * pixels are reconstructed must bump both — otherwise the app happily replays
+ * a render produced by the previous, buggy algorithm and the fix appears to
+ * have done nothing. */
+const MAGIC_ALGO_VERSION = 9;
+
+/** Params whose change means a baked Magic Remove render no longer matches the
+ * mask settings, so the stored sidecar must be dropped.
+ *
+ * NOTE: `engine` and `removalMode` are NOT here. They still change the pixels,
+ * but they are caught by the render-key comparison inside `magicResultReady`
+ * (which hashes the engine), not by an explicit invalidation.
+ *
+ * INVARIANT (asserted by scripts/test-magic-modes.mts): everything in this list
+ * except `MAGIC_MANUAL_RENDER_KEYS` must also appear in `MAGIC_REAPPLY_KEYS`.
+ * A key that invalidates a render without being re-appliable leaves the user
+ * looking at the original footage, convinced the control is broken — which is
+ * exactly the bug this list was split up to prevent. */
+export const MAGIC_RENDER_KEYS = [
+  "strokes",
+  "keyframes",
+  "feather",
+  "expand",
+  "trackingAccuracy",
+  "removalStrength",
+  "restorationStrategy",
+] as const;
+
+/** Render-affecting, but deliberately NOT re-applied automatically: these are
+ * mask edits. Re-rendering mid-brush would be surprising and expensive, and
+ * the panel already tells the user to press Remove when the mask changes. */
+export const MAGIC_MANUAL_RENDER_KEYS = ["strokes", "keyframes"] as const;
+
+/** Render-affecting changes the app re-applies by itself, once the user stops
+ * dragging. Anything a user can tune on an already-rendered clip belongs here,
+ * from whichever surface exposes it (the monitor panel's Advanced section and
+ * the Applied tab's Effect Controls are both in scope — fixing only one of them
+ * is what made the Applied tab look dead). */
+export const MAGIC_REAPPLY_KEYS = [
+  "feather",
+  "expand",
+  "removalStrength",
+  "restorationStrategy",
+  "engine",
+  "removalMode",
+  "trackingAccuracy",
+] as const;
+
+/** True when a patch contains a change that must be re-rendered to be seen. */
+export function touchesMagicRender(patch: Record<string, unknown>): boolean {
+  return Object.keys(patch).some((k) =>
+    (MAGIC_REAPPLY_KEYS as readonly string[]).includes(k),
+  );
+}
+
 /** Snapshot of everything that changes the rendered result — used to detect
  * when a stored resultPath sidecar is stale and must be re-rendered. */
 export function magicRenderKey(params: Record<string, unknown> | null | undefined): string {
   if (!params) return "";
   return JSON.stringify({
+    v: MAGIC_ALGO_VERSION,
     s: params.strokes ?? [],
     k: params.keyframes ?? [],
     f: params.feather,
     e: params.expand,
     a: params.trackingAccuracy,
     r: params.removalStrength,
+    g: params.engine,
+    t: params.restorationStrategy ?? "auto",
+    // The simple menu's choice. It resolves into `g`/`t` on the Rust side, so
+    // two modes that expand to the same engine + strategy still share a
+    // sidecar; keeping it in the key just means a mode change is always
+    // re-evaluated rather than silently reusing a render the user did not ask
+    // for.
+    m: params.removalMode ?? "",
+    // Operation + recolor transform must be part of the liveness key: a recolor
+    // is a different result than a removal with the same mask, and a different
+    // target/source color is a different render again.
+    o: params.operation ?? "remove",
+    c: params.colorOp ?? null,
   });
 }
 

@@ -759,6 +759,18 @@ button:disabled {
   z-index: 1;
 }
 
+/* The standby element stays decoded but invisible so a cut can reveal it
+   without clearing the frame that is already on screen. */
+.monitor-video[data-live="0"] {
+  visibility: hidden;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.monitor-video[data-live="1"] {
+  z-index: 2;
+}
+
 .monitor-empty,
 .monitor-audio-only {
   position: absolute;

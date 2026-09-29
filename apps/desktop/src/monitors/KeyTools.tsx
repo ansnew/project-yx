@@ -22,6 +22,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { usePlayheadTime } from "../playback/playbackClock";
+import { DraggableToolPanel } from "./DraggableToolPanel";
 import {
   applyChromakeyToImageData,
   bgMaskRenderKey,
@@ -551,11 +552,11 @@ export function BackgroundKeyPanel({
           }
         />
       )}
-      <div
-        className="magic-panel bg-panel"
-        onPointerDown={(e) => e.stopPropagation()}
-        onWheel={(e) => e.stopPropagation()}
-        onDoubleClick={(e) => e.stopPropagation()}
+      <DraggableToolPanel
+        storageKey="background-key"
+        title="Background tools"
+        className="bg-panel"
+        onClose={onDone}
       >
         <div className="magic-row">
           <div className="magic-modes" role="group" aria-label="Key method">
@@ -716,7 +717,7 @@ export function BackgroundKeyPanel({
               ? `${shapes.length} area${shapes.length > 1 ? "s" : ""} — draw more, or press Done. Original image stays untouched.`
               : "Drag on the monitor to select the area to remove."}
         </div>
-      </div>
+      </DraggableToolPanel>
     </>
   );
 }

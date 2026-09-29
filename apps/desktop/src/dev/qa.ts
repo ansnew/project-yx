@@ -232,6 +232,37 @@ if (!isImagePath(clip.media_path)) {
       params: { color: "#00b140", similarity: 0.28, blend: 0.08, spill: 0 },
     });
   }
+  if (seed === "magic") {
+    // ?seed=magic — a magicremove filter with a box mask over the clip, so the
+    // simple "Magic Removal" menu boots with a real mask already in place.
+    // Open the tool through the real toolbar (or __qa.clickTool("Magic")) and
+    // drive the three options with __qa.magicMode("...").
+    clip.filters.push({
+      id: "qa-magic",
+      kind: "magicremove",
+      enabled: true,
+      params: {
+        strokes: [{ points: [], radius: 0, rect: [0.35, 0.35, 0.3, 0.3] }],
+        keyframes: [],
+        anchorTime: 0,
+        brushSize: 0.025,
+        feather: 0.008,
+        expand: 0.01,
+        trackingAccuracy: "medium",
+        removalStrength: 100,
+        scopeIn: 0,
+        scopeOut: 0,
+        removalMode: "auto",
+        engine: "builtin_cpu",
+        restorationStrategy: "blur",
+        operation: "remove",
+        colorOp: null,
+        status: "idle",
+        renderKey: "",
+        resultPath: "",
+      },
+    });
+  }
 }
 
 const host = document.getElementById("app") as HTMLDivElement;
@@ -279,6 +310,34 @@ async function dragEl(el: Element, dx: number, dy: number, steps = 6) {
 }
 
 const sleep = (ms: number) => new Promise<void>((res) => setTimeout(res, ms));
+
+/** The Applied inspector's "monitor is not showing this clip" warning. */
+function readAppliedBanner() {
+  const el = document.querySelector(".ei-offpreview");
+  return el
+    ? { shown: true, text: (el.textContent ?? "").replace(/\s+/g, " ").trim() }
+    : { shown: false, text: "" };
+}
+
+/** Snapshot of the Magic Removal simple menu: the three options, which one is
+ * active, the primary button's label, and whether Advanced is expanded. */
+function readMagicMenu() {
+  const panel = document.querySelector(".magic-panel");
+  if (!panel) return { error: "magic panel not open" };
+  return {
+    options: Array.from(panel.querySelectorAll(".magic-quick-btn")).map((b) => ({
+      label: (b.querySelector(".magic-quick-label")?.textContent ?? "").trim(),
+      badge: (b.querySelector(".magic-quick-badge")?.textContent ?? "").trim(),
+      active: b.classList.contains("active"),
+    })),
+    primary: (panel.querySelector(".magic-primary .magic-btn.primary")?.textContent ?? "")
+      .replace(/\s+/g, " ")
+      .trim(),
+    hint: (panel.querySelector(".magic-hint")?.textContent ?? "").trim(),
+    advancedOpen: !!panel.querySelector(".magic-advanced"),
+    errs: w.__errs.length,
+  };
+}
 
 w.__qa = {
   /** Seek the authoritative clock AND the monitor video element. */
@@ -420,5 +479,54 @@ w.__qa = {
     await dragEl(v, dx, dy);
     await sleep(300);
     return { before, after: v.style.transform, errs: w.__errs.length };
+  },
+  /** Magic Removal: the simple menu as rendered (three options + primary). */
+  magicMenu() {
+    return readMagicMenu();
+  },
+  /** Click one of the simple menu's options by label and report the menu after
+   * the commit round-trip settled. */
+  async magicMode(label: string) {
+    const panel = document.querySelector(".magic-panel");
+    const b = Array.from(
+      panel?.querySelectorAll(".magic-quick-btn") ?? [],
+    ).find((x) => x.textContent?.includes(label));
+    if (!b) return { error: `magic option "${label}" not found` };
+    (b as HTMLElement).click();
+    await sleep(300);
+    return readMagicMenu();
+  },
+  /** Switch the Project Bin to the Applied tab (Effect Controls). */
+  async openAppliedTab() {
+    const b = Array.from(document.querySelectorAll(".bin-tabs button")).find(
+      (x) => x.textContent?.trim() === "Applied",
+    );
+    if (!b) return { error: "Applied tab not found" };
+    (b as HTMLElement).click();
+    await sleep(250);
+    return { ok: true, banner: readAppliedBanner() };
+  },
+  /** Applied inspector: does it warn that the monitor shows another clip? */
+  appliedBanner() {
+    return readAppliedBanner();
+  },
+  /** Click the banner's "Show in monitor" button and report the new state. */
+  async showInMonitor() {
+    const b = document.querySelector(
+      ".ei-offpreview button",
+    ) as HTMLElement | null;
+    if (!b) return { error: "no 'Show in monitor' button (banner not shown?)" };
+    b.click();
+    await sleep(350);
+    return { banner: readAppliedBanner(), errs: w.__errs.length };
+  },
+  /** Expand/collapse the Advanced disclosure. */
+  async magicAdvanced() {
+    const panel = document.querySelector(".magic-panel");
+    const t = panel?.querySelector(".magic-options-toggle") as HTMLElement | null;
+    if (!t) return { error: "advanced toggle not found" };
+    t.click();
+    await sleep(200);
+    return readMagicMenu();
   },
 };

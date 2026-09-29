@@ -24,6 +24,28 @@
   flex-shrink: 0;
 }
 
+.ei-drag-header {
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+
+.ei-drag-header:active {
+  cursor: grabbing;
+}
+
+.ei-drag-grip,
+.ei-drag-hint {
+  color: var(--muted, #8f8f9a);
+  font-size: 0.65rem;
+}
+
+.ei-drag-hint {
+  margin-left: auto;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
 .ei-title {
   font-weight: 650;
   letter-spacing: 0.02em;
@@ -70,6 +92,43 @@
   color: var(--muted, #8a8a94);
   font-size: 0.7rem;
   line-height: 1.35;
+}
+
+/* "The monitor is not showing this clip" — the explanation for edits that
+   appear to do nothing. Deliberately calm, not an error: editing a clip you
+   cannot see is a legitimate thing to do, it just needs saying. */
+.ei-offpreview {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  margin: 0.5rem 0.55rem 0.1rem;
+  padding: 0.5rem 0.6rem;
+  border: 1px solid var(--accent, #b76af0);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--accent, #b76af0) 12%, transparent);
+  flex-shrink: 0;
+}
+
+.ei-offpreview p {
+  margin: 0;
+  font-size: 0.68rem;
+  line-height: 1.4;
+  color: var(--text, #e8e8ee);
+}
+
+.ei-offpreview button {
+  align-self: flex-start;
+  padding: 0.22rem 0.6rem;
+  font-size: 0.68rem;
+  cursor: pointer;
+  border: 1px solid var(--accent, #b76af0);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--accent, #b76af0);
+}
+
+.ei-offpreview button:hover {
+  background: color-mix(in srgb, var(--accent, #b76af0) 22%, transparent);
 }
 
 .ei-empty {

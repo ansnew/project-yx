@@ -127,7 +127,9 @@
   padding: 12px 14px;
   cursor: pointer;
   text-align: left;
-  transition: background 0.12s ease, border-color 0.12s ease;
+  transition:
+    background 0.12s ease,
+    border-color 0.12s ease;
 }
 
 .image-picker-browse:hover {
@@ -162,7 +164,9 @@
   border-radius: 8px;
   cursor: pointer;
   overflow: hidden;
-  transition: border-color 0.12s ease, transform 0.12s ease;
+  transition:
+    border-color 0.12s ease,
+    transform 0.12s ease;
 }
 
 .image-picker-card:hover {
@@ -212,7 +216,9 @@
   border: 1px solid rgba(255, 255, 255, 0.1);
   border-radius: 8px;
   cursor: pointer;
-  transition: border-color 0.12s ease, transform 0.12s ease;
+  transition:
+    border-color 0.12s ease,
+    transform 0.12s ease;
 }
 
 .text-preset-card:hover {
@@ -242,8 +248,8 @@
   min-height: 74px;
   display: grid;
   place-items: center;
-  background:
-    repeating-conic-gradient(#141419 0% 25%, #1b1b22 0% 50%) 50% / 18px 18px;
+  background: repeating-conic-gradient(#141419 0% 25%, #1b1b22 0% 50%) 50% /
+    18px 18px;
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 8px;
   padding: 14px;
@@ -427,7 +433,9 @@
   position: absolute;
   box-sizing: border-box;
   border: 1.5px solid #38bdf8;
-  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.55), 0 0 10px rgba(56, 189, 248, 0.35);
+  box-shadow:
+    0 0 0 9999px rgba(0, 0, 0, 0.55),
+    0 0 10px rgba(56, 189, 248, 0.35);
   z-index: 10;
   touch-action: none;
   user-select: none;
@@ -492,7 +500,10 @@
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.75);
   z-index: 12;
   touch-action: none;
-  transition: transform 0.1s ease, background-color 0.1s ease, border-color 0.1s ease;
+  transition:
+    transform 0.1s ease,
+    background-color 0.1s ease,
+    border-color 0.1s ease;
 }
 
 .crop-handle:hover,
@@ -641,6 +652,10 @@
 /* Magic Remove (AI Eraser) overlay + panel                            */
 /* ------------------------------------------------------------------ */
 
+/* The frame shows the brush-ring cursor while Magic Remove is open, so the
+   OS pointer is suppressed here. Scoped to the tool's own surfaces ONLY —
+   the panel (`z-index: 20`) sits above the canvas and must keep a normal
+   pointer, otherwise it appears to have no cursor at all. */
 .monitor-frame.magic-mode {
   cursor: none;
 }
@@ -652,6 +667,24 @@
   height: 100%;
   z-index: 5;
   touch-action: none;
+  cursor: none;
+}
+
+/* Everything above the canvas restores the real pointer. */
+.magic-panel,
+.magic-panel * {
+  cursor: default;
+}
+
+.magic-panel button,
+.magic-panel select,
+.magic-panel input[type="range"],
+.magic-panel input[type="checkbox"] {
+  cursor: pointer;
+}
+
+.magic-panel input[type="range"] {
+  cursor: ew-resize;
 }
 
 .magic-cursor {
@@ -662,8 +695,14 @@
   height: 20px;
   border: 1.5px solid rgba(226, 178, 255, 0.95);
   border-radius: 50%;
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55), inset 0 0 0 1px rgba(0, 0, 0, 0.35);
+  box-shadow:
+    0 0 0 1px rgba(0, 0, 0, 0.55),
+    inset 0 0 0 1px rgba(0, 0, 0, 0.35);
   pointer-events: none;
+  /* Above the canvas (5), below the panel (20) — the ring must stay hidden
+     while the pointer is over the panel, otherwise a phantom brush ring
+     floats inside the panel (the panel covers the canvas, so no pointermove
+     fires on the canvas to turn it off). */
   z-index: 6;
   opacity: 0;
   transition: opacity 0.12s ease;
@@ -686,28 +725,134 @@
   position: absolute;
   left: 50%;
   bottom: 10px;
-  transform: translateX(-50%);
-  z-index: 7;
+  /* The transform is applied inline (translateX(-50%) + the user's drag
+     offset), so the panel can be moved aside to uncover the frame. */
+  z-index: 20;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  max-width: min(94%, 640px);
-  padding: 8px 10px;
-  border-radius: 10px;
-  background: rgba(18, 16, 26, 0.92);
+  gap: 8px;
+  /* `.monitor-frame` is `overflow: hidden` and the phone frame is only
+     9/16 wide, so a fixed width would be clipped. Clamp against the frame
+     and cap the height so the panel can never push its own buttons out of
+     view; the body scrolls instead. */
+  width: min(94%, 460px);
+  max-width: 100%;
+  max-height: calc(100% - 20px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(18, 16, 26, 0.94);
   border: 1px solid rgba(183, 106, 240, 0.35);
-  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.45);
-  backdrop-filter: blur(6px);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.5);
+  backdrop-filter: blur(8px);
   color: #e8e4f2;
   font-size: 11px;
 }
 
+/* Narrow (phone / 9:16) frame: stack the two primary actions so the labels
+   keep room to breathe instead of being squeezed into two columns. */
+@media (max-width: 380px) {
+  .magic-primary {
+    flex-direction: column;
+  }
+
+  .magic-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+
+  .magic-modes {
+    justify-content: center;
+  }
+
+  .magic-slider {
+    justify-content: space-between;
+  }
+
+  .magic-slider input[type="range"] {
+    flex: 1;
+  }
+}
+
+/* ---- Header: drag handle + title + close ------------------------- */
+.magic-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  /* The header is the drag handle, so it must not select text or show an
+     I-beam while being dragged. */
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+  margin: -2px -4px 0;
+  padding: 2px 4px;
+  border-radius: 7px;
+}
+
+.magic-head:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.magic-head:active {
+  cursor: grabbing;
+}
+
+.magic-head-grip {
+  color: #8f86a8;
+  font-size: 12px;
+  line-height: 1;
+  letter-spacing: -1px;
+}
+
+.magic-head-hint {
+  font-size: 9.5px;
+  color: #6f687f;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+}
+
+.magic-head-title {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.2px;
+  color: #e6dcff;
+  margin-right: auto;
+}
+
+.magic-head-close {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  line-height: 1;
+  font-size: 12px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.05);
+  color: #cfc8dd;
+  cursor: pointer;
+}
+
+.magic-head-close:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+}
+
+/* Shared row shell. Centred by default — the Blur Region and BG Key panels
+   rely on this plus `.magic-actions { margin-left: auto }` to push their
+   actions right. Magic Remove overrides to `space-between` below. */
 .magic-row {
   display: flex;
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
   justify-content: center;
+}
+
+.magic-panel:not(.br-panel):not(.bg-panel) > .magic-row {
+  justify-content: space-between;
 }
 
 .magic-modes {
@@ -718,7 +863,7 @@
 }
 
 .magic-modes button {
-  padding: 3px 9px;
+  padding: 4px 9px;
   background: transparent;
   border: none;
   color: #cfc8dd;
@@ -726,7 +871,7 @@
   cursor: pointer;
 }
 
-.magic-modes button+button {
+.magic-modes button + button {
   border-left: 1px solid rgba(255, 255, 255, 0.1);
 }
 
@@ -740,6 +885,59 @@
   cursor: default;
 }
 
+/* ---- Simple menu: the 2–3 choice removal picker ------------------- */
+/* The whole feature is these buttons plus one Remove click, so they are the
+   largest, loudest controls in the panel. */
+.magic-quick {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  width: 100%;
+}
+
+.magic-quick-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 7px 4px 6px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 8px;
+  color: #d8d0e8;
+  cursor: pointer;
+  line-height: 1.15;
+  transition:
+    background 0.12s ease,
+    border-color 0.12s ease;
+}
+
+.magic-quick-btn:hover {
+  background: rgba(183, 106, 240, 0.16);
+}
+
+.magic-quick-btn.active {
+  background: linear-gradient(135deg, #8d4ddb, #b76af0);
+  border-color: rgba(255, 255, 255, 0.32);
+  color: #fff;
+}
+
+.magic-quick-label {
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.magic-quick-badge {
+  font-size: 9px;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  opacity: 0.72;
+}
+
+.magic-quick-btn.active .magic-quick-badge {
+  opacity: 0.92;
+}
+
 .magic-slider {
   display: inline-flex;
   align-items: center;
@@ -747,14 +945,35 @@
   white-space: nowrap;
 }
 
-.magic-slider>span:first-child {
+/* Recolor operation controls — a grouped block under the mask tools. */
+.magic-recolor {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px 6px 10px;
+  margin: 4px 4px 2px;
+  border-top: 1px solid rgba(183, 106, 240, 0.28);
+  border-bottom: 1px solid rgba(183, 106, 240, 0.18);
+}
+
+.magic-recolor .magic-slider input[type="color"] {
+  width: 34px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 5px;
+  background: #2a2438;
+  cursor: pointer;
+}
+
+.magic-slider > span:first-child {
   color: #b3aac6;
-  min-width: 42px;
+  min-width: 46px;
   text-align: right;
 }
 
 .magic-slider input[type="range"] {
-  width: 76px;
+  width: 88px;
   accent-color: #b76af0;
 }
 
@@ -764,7 +983,7 @@
   border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 5px;
   font-size: 11px;
-  padding: 1px 4px;
+  padding: 2px 4px;
 }
 
 .magic-val {
@@ -773,10 +992,62 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* Shared action cluster — used by the Blur Region and BG Key panels
+   (`.magic-panel br-panel` / `.bg-panel`), which reuse the magic shell.
+   Magic Remove itself no longer uses this: it lays its primaries out with
+   `.magic-primary`. */
 .magic-actions {
   display: inline-flex;
   gap: 6px;
   margin-left: auto;
+}
+
+/* ---- One-line guidance under the tool row ------------------------ */
+.magic-hint {
+  text-align: center;
+  color: #b8aed0;
+  font-size: 10.5px;
+  line-height: 1.35;
+}
+
+/* ---- Primary actions: the only two loud buttons ------------------ */
+.magic-primary {
+  display: flex;
+  gap: 8px;
+}
+
+.magic-primary .magic-btn {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 8px 10px;
+  text-align: left;
+}
+
+/* The simple view has a single button, so it owns the whole row. */
+.magic-primary .magic-btn.wide {
+  flex: 1 1 100%;
+}
+
+.magic-btn-glyph {
+  font-size: 15px;
+  line-height: 1;
+  flex: none;
+}
+
+.magic-btn-label {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.25;
+  min-width: 0;
+}
+
+.magic-btn-label small {
+  font-size: 9.5px;
+  font-weight: 400;
+  opacity: 0.72;
 }
 
 .magic-btn {
@@ -811,34 +1082,127 @@
   background: linear-gradient(135deg, #8d4ddb, #b76af0);
 }
 
+.magic-btn.secondary {
+  background: rgba(255, 255, 255, 0.07);
+  border-color: rgba(183, 106, 240, 0.32);
+  color: #ded4f7;
+  font-weight: 500;
+}
+
+.magic-btn.secondary:hover:not(:disabled) {
+  background: rgba(183, 106, 240, 0.18);
+}
+
 .magic-btn.danger {
   border-color: rgba(255, 110, 110, 0.4);
   color: #ffb3b3;
 }
 
-/* ⚙ toggle for the advanced settings row */
-.magic-btn.gear {
-  padding: 4px 8px;
-  font-size: 12px;
-  line-height: 1;
+.magic-btn.sm {
+  padding: 3px 9px;
+  font-size: 10.5px;
+  align-self: flex-start;
 }
 
-.magic-btn.gear.active {
-  background: rgba(183, 106, 240, 0.35);
-  border-color: rgba(183, 106, 240, 0.55);
-  color: #fff;
+/* ---- Folded options: a quiet disclosure row ---------------------- */
+.magic-options-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 6px;
+  background: transparent;
+  border: none;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  color: #b9b0d0;
+  font-size: 11px;
+  cursor: pointer;
+  text-align: left;
 }
 
-.magic-row.magic-advanced {
-  padding-top: 6px;
+.magic-options-toggle:hover {
+  color: #e2d9f7;
+}
+
+.magic-options-toggle .caret {
+  font-size: 9px;
+  color: #8f86a8;
+}
+
+/* What lives behind the toggle — muted, pushed right, never competes with
+   the label itself. */
+.magic-options-toggle .magic-options-sub {
+  margin-left: auto;
+  font-size: 9.5px;
+  color: #7d7495;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.magic-options-toggle:hover .magic-options-sub {
+  color: #a396c4;
+}
+
+.magic-badge {
+  font-size: 9.5px;
+  padding: 1px 6px;
+  border-radius: 9px;
+  color: #d8c4ff;
+  background: rgba(183, 106, 240, 0.2);
+  border: 1px solid rgba(183, 106, 240, 0.4);
+}
+
+.magic-advanced {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 2px 8px;
   border-top: 1px dashed rgba(255, 255, 255, 0.1);
+}
+
+/* "Fine-tune — changes apply automatically": the promise that makes the
+   sliders below worth touching. */
+.magic-advanced-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: #c9a7f0;
+}
+
+.magic-advanced-head span {
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+  font-size: 10px;
+  color: #9a8fb8;
+}
+
+.magic-advanced select:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.magic-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: #cfc8dd;
+  cursor: pointer;
+}
+
+.magic-check input[type="checkbox"] {
+  accent-color: #b76af0;
 }
 
 .magic-progress-row {
   display: flex;
   align-items: center;
   gap: 10px;
-  min-width: 320px;
 }
 
 .magic-phase {
@@ -873,6 +1237,249 @@
   color: #a99fc0;
   font-size: 10.5px;
 }
+.magic-status.warn {
+  color: #ffb4a8;
+  background: rgba(255, 90, 70, 0.12);
+  border: 1px solid rgba(255, 120, 100, 0.35);
+  border-radius: 6px;
+  padding: 4px 6px;
+  line-height: 1.35;
+}
+.magic-status.warn code {
+  background: rgba(0, 0, 0, 0.35);
+  padding: 0 4px;
+  border-radius: 3px;
+  word-break: break-all;
+}
+.magic-status.detail {
+  color: #cdbff0;
+  font-size: 10px;
+  padding: 2px 4px;
+}
+
+/* Engine / model strip — sits at the BOTTOM of the Magic Remove panel so
+   configuration never competes with the actual painting work. */
+.magic-enginebar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 2px 1px;
+  border-top: 1px solid rgba(183, 106, 240, 0.22);
+}
+
+.magic-enginebar-label {
+  font-size: 10.5px;
+  color: #b9b0d0;
+  white-space: nowrap;
+}
+
+.magic-engine-select {
+  flex: 1;
+  min-width: 0;
+  background: rgba(0, 0, 0, 0.35);
+  color: #eae3fb;
+  border: 1px solid rgba(183, 106, 240, 0.35);
+  border-radius: 5px;
+  padding: 2px 4px;
+  font-size: 10.5px;
+}
+
+.magic-engine-chip {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 9px;
+  white-space: nowrap;
+  border: 1px solid transparent;
+}
+.magic-engine-chip.ok {
+  color: #9be6b4;
+  background: rgba(60, 190, 110, 0.14);
+  border-color: rgba(60, 190, 110, 0.4);
+}
+.magic-engine-chip.warn {
+  color: #ffcf9a;
+  background: rgba(255, 160, 60, 0.14);
+  border-color: rgba(255, 160, 60, 0.42);
+}
+.magic-engine-chip.ai-off {
+  color: #b9c6dc;
+  background: rgba(120, 150, 200, 0.12);
+  border-color: rgba(140, 170, 220, 0.34);
+}
+
+.magic-btn.install {
+  white-space: nowrap;
+  border-color: rgba(120, 200, 255, 0.5);
+  background: rgba(90, 170, 255, 0.16);
+  color: #d6ecff;
+}
+.magic-btn.install:hover:not(:disabled) {
+  background: rgba(90, 170, 255, 0.28);
+}
+/* Passive "model is ready" chip. Reads as a status, not a button; the
+   deliberate ~200 MB re-download sits in an ordinary `.magic-btn` beside it so
+   it always has a real, visible hit area. (An earlier version used a 9px
+   `all: unset` inline link here — `all: unset` on a <button> strips the hit
+   area and appearance, so clicks appeared to do nothing.) */
+.magic-engine-chip.ok.ready {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+/* Inline confirm pair shown in place of the chip before a re-download. */
+.magic-reinstall-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.magic-reinstall-confirm .magic-btn {
+  font-size: 10px;
+  padding: 2px 7px;
+}
+
+.magic-enginebar-info {
+  border: 1px solid rgba(183, 106, 240, 0.3);
+  background: transparent;
+  color: #cbbde8;
+  border-radius: 50%;
+  width: 18px;
+  height: 18px;
+  line-height: 1;
+  font-size: 11px;
+  cursor: pointer;
+  padding: 0;
+  flex: none;
+}
+.magic-enginebar-info:hover,
+.magic-enginebar-info.active {
+  background: rgba(183, 106, 240, 0.22);
+  color: #f1ecff;
+}
+
+.magic-modelbar {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(120, 200, 255, 0.3);
+  background: rgba(90, 170, 255, 0.1);
+}
+
+.magic-modelbar-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.magic-modelbar-title {
+  color: #d6ecff;
+  font-weight: 500;
+}
+
+.magic-modelbar .magic-progress {
+  flex: none;
+  width: 100%;
+}
+
+.magic-modelbar-text {
+  font-size: 10.5px;
+  color: #cfe4ff;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.magic-modelbar-sub {
+  font-size: 10px;
+  color: #9db8d8;
+  font-variant-numeric: tabular-nums;
+}
+
+/* No byte total yet (connecting) — sweep instead of sitting at 0%. */
+.magic-progress.indeterminate .magic-progress-fill {
+  width: 35% !important;
+  transition: none;
+  animation: magic-progress-sweep 1.1s ease-in-out infinite;
+}
+
+@keyframes magic-progress-sweep {
+  0% {
+    transform: translateX(-100%);
+  }
+
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.magic-engine-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px;
+  font-size: 10.5px;
+  background: rgba(0, 0, 0, 0.22);
+  border-radius: 6px;
+}
+.magic-engine-info-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+.magic-engine-info-row .dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #6b6480;
+  flex: none;
+  transform: translateY(-1px);
+}
+.magic-engine-info-row .dot.ok {
+  background: #4fd07f;
+}
+.magic-engine-info-row .dot.warn {
+  background: #ffa93c;
+}
+.magic-engine-info-row .name {
+  color: #d8cff0;
+  white-space: nowrap;
+}
+.magic-engine-info-row .state {
+  color: #a99fc0;
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.magic-engine-info-row .path {
+  color: #cdbff0;
+  background: rgba(0, 0, 0, 0.35);
+  padding: 0 4px;
+  border-radius: 3px;
+  word-break: break-all;
+}
+.magic-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px;
+  align-items: center;
+}
+.magic-preview img {
+  max-width: 100%;
+  max-height: 260px;
+  border-radius: 6px;
+  border: 1px solid rgba(183, 106, 240, 0.4);
+  background: #000;
+}
+
+/* The engine bar is a config strip — its native controls read better at a
+   slightly larger hit size than the old toolbar variant. */
+.magic-enginebar .magic-btn.install {
+  padding: 3px 9px;
+  font-size: 10.5px;
+}
+
 /* ------------------------------------------------------------------ */
 /* Blur Region (Blur tool) overlay                                     */
 /* ------------------------------------------------------------------ */
@@ -1038,6 +1645,69 @@
   fill: rgba(61, 214, 140, 0.12);
   stroke: rgba(61, 214, 140, 0.95);
   stroke-width: 1.5;
+}
+
+/* Shared tool-panel chrome. Every monitor tool can use the same interaction
+   contract instead of inventing its own fixed control surface. */
+.draggable-tool-panel {
+  resize: both;
+  min-width: 240px;
+  min-height: 72px;
+  overflow: auto;
+}
+
+.draggable-tool-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: -2px -4px 2px;
+  padding: 3px 4px;
+  border-radius: 7px;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+
+.draggable-tool-panel-head:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.draggable-tool-panel-head:active {
+  cursor: grabbing;
+}
+
+.draggable-tool-panel-grip {
+  color: #8f86a8;
+  letter-spacing: -1px;
+}
+
+.draggable-tool-panel-title {
+  color: #e6dcff;
+  font-size: 12px;
+  font-weight: 600;
+  margin-right: auto;
+}
+
+.draggable-tool-panel-hint {
+  color: #8c819f;
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.3px;
+}
+
+.draggable-tool-panel-close {
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 5px;
+  padding: 2px 6px;
+  color: #cfc8dd;
+  background: transparent;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.draggable-tool-panel-close:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: #fff;
 }
 
 .bg-draft.sub {

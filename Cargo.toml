@@ -6,11 +6,12 @@ members = [
     "crates/yx-media",
     "crates/yx-compositor",
     "crates/yx-proxy",
+    "crates/yx-inpaint",
     "apps/desktop/src-tauri",
 ]
 
 [workspace.package]
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 license = "GPL-3.0-or-later"
 authors = ["Project YX Contributors"]
@@ -22,6 +23,7 @@ yx-timeline = { path = "crates/yx-timeline" }
 yx-media = { path = "crates/yx-media" }
 yx-compositor = { path = "crates/yx-compositor" }
 yx-proxy = { path = "crates/yx-proxy" }
+yx-inpaint = { path = "crates/yx-inpaint" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

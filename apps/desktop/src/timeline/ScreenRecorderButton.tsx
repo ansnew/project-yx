@@ -4,9 +4,12 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import "./ScreenRecorderButton.css";
 
 type Props = {
-  /** Called with the saved recording file path — placed on the timeline. */
-  onSaved: (path: string) => void;
+  /** Called with the saved recording file path and the timeline position
+   * where the take STARTED — the clip must land at that same spot. */
+  onSaved: (path: string, startAt: number) => void;
   onStatus: (message: string) => void;
+  /** Reads the live playhead — captured when the take actually begins. */
+  getPlayhead: () => number;
 };
 
 const MAX_SECONDS = 2 * 60 * 60; // 2h safety cap
@@ -33,7 +36,11 @@ function loadPrefs(): Prefs {
  * - Auto-save when the user presses the browser "Stop sharing" bar
  * - Lands on the timeline as a normal video+audio clip
  */
-export function ScreenRecorderButton({ onSaved, onStatus }: Props) {
+export function ScreenRecorderButton({
+  onSaved,
+  onStatus,
+  getPlayhead,
+}: Props) {
   const [prefs, setPrefs] = useState<Prefs>(loadPrefs);
   const [recording, setRecording] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -57,6 +64,10 @@ export function ScreenRecorderButton({ onSaved, onStatus }: Props) {
   const drawTimerRef = useRef(0);
   const timerRef = useRef(0);
   const cancelledRef = useRef(false);
+  /** Playhead position captured the moment this take began. The clip must
+   * land there — NOT wherever the playhead drifted by the time the user
+   * presses stop (playback/scrubbing during a take moves it). */
+  const startAtRef = useRef(0);
 
   useEffect(() => {
     localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
@@ -149,7 +160,10 @@ export function ScreenRecorderButton({ onSaved, onStatus }: Props) {
         } as MediaTrackConstraints,
       });
     } catch (e) {
-      if (String(e).includes("Permission denied") || String(e).includes("NotAllowed")) {
+      if (
+        String(e).includes("Permission denied") ||
+        String(e).includes("NotAllowed")
+      ) {
         onStatus("Screen capture was cancelled or blocked");
       } else {
         onStatus(`Screen capture failed: ${String(e)}`);
@@ -168,7 +182,9 @@ export function ScreenRecorderButton({ onSaved, onStatus }: Props) {
         micStreamRef.current = mic;
         streamsRef.current.push(mic);
       } catch {
-        onStatus("Microphone unavailable — toggle the mic during recording to retry");
+        onStatus(
+          "Microphone unavailable — toggle the mic during recording to retry",
+        );
       }
     }
 
@@ -219,7 +235,10 @@ export function ScreenRecorderButton({ onSaved, onStatus }: Props) {
       const ctx = canvas.getContext("2d");
       const bubbleW = Math.round(w * 0.18);
       const bubbleH = Math.round(
-        bubbleW * (camVideo.videoHeight ? camVideo.videoHeight / camVideo.videoWidth : 0.5625),
+        bubbleW *
+          (camVideo.videoHeight
+            ? camVideo.videoHeight / camVideo.videoWidth
+            : 0.5625),
       );
       const margin = Math.round(w * 0.02);
       const drawFrame = () => {
@@ -308,6 +327,9 @@ export function ScreenRecorderButton({ onSaved, onStatus }: Props) {
     screenTrack.addEventListener("ended", () => stop(false), { once: true });
     recorderRef.current = recorder;
     recorder.start(1000);
+    // Capture where the take begins NOW — after the picker dialog and any
+    // playback that happened while it was open.
+    startAtRef.current = getPlayhead();
     setSeconds(0);
     setMicLive(!!mic);
     timerRef.current = window.setInterval(() => {
@@ -333,7 +355,9 @@ export function ScreenRecorderButton({ onSaved, onStatus }: Props) {
     window.clearInterval(drawTimerRef.current);
     recorderRef.current?.stop();
     streamsRef.current.forEach((s) => s.getTracks().forEach((t) => t.stop()));
-    void getCurrentWindow().setAlwaysOnTop(false).catch(() => undefined);
+    void getCurrentWindow()
+      .setAlwaysOnTop(false)
+      .catch(() => undefined);
   }
 
   async function finish() {
@@ -345,7 +369,11 @@ export function ScreenRecorderButton({ onSaved, onStatus }: Props) {
     recorderRef.current = null;
     if (cancelledRef.current || blob.size === 0) {
       setSaving(false);
-      onStatus(cancelledRef.current ? "Screen recording discarded" : "Screen recording was empty");
+      onStatus(
+        cancelledRef.current
+          ? "Screen recording discarded"
+          : "Screen recording was empty",
+      );
       return;
     }
     try {
@@ -354,7 +382,7 @@ export function ScreenRecorderButton({ onSaved, onStatus }: Props) {
         bytes,
         ext: "webm",
       });
-      onSaved(path);
+      onSaved(path, startAtRef.current);
     } catch (e) {
       onStatus(String(e));
     } finally {
@@ -367,7 +395,12 @@ export function ScreenRecorderButton({ onSaved, onStatus }: Props) {
 
   if (saving) {
     return (
-      <button type="button" className="vo-btn" disabled title={error ?? undefined}>
+      <button
+        type="button"
+        className="vo-btn"
+        disabled
+        title={error ?? undefined}
+      >
         Saving recording…
       </button>
     );
@@ -401,10 +434,20 @@ export function ScreenRecorderButton({ onSaved, onStatus }: Props) {
           {micLive ? "🎙 Mic on" : "🎙 Mic off"}
         </button>
         {prefs.camera && <div ref={previewHostRef} className="sr-preview" />}
-        <button type="button" className="vo-btn stop" title="Stop and add to timeline" onClick={() => stop(false)}>
+        <button
+          type="button"
+          className="vo-btn stop"
+          title="Stop and add to timeline"
+          onClick={() => stop(false)}
+        >
           ■
         </button>
-        <button type="button" className="vo-btn cancel" title="Discard recording" onClick={() => stop(true)}>
+        <button
+          type="button"
+          className="vo-btn cancel"
+          title="Discard recording"
+          onClick={() => stop(true)}
+        >
           ×
         </button>
       </div>
@@ -414,7 +457,11 @@ export function ScreenRecorderButton({ onSaved, onStatus }: Props) {
   function toggleCameraPref() {
     setPrefs((p) => {
       const next = { ...p, camera: !p.camera };
-      onStatus(next.camera ? "Camera bubble on for next recording" : "Camera bubble off");
+      onStatus(
+        next.camera
+          ? "Camera bubble on for next recording"
+          : "Camera bubble off",
+      );
       return next;
     });
   }

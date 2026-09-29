@@ -64,6 +64,12 @@ pub struct HardwareProfile {
     pub logical_cpus: usize,
     pub physical_cpus: usize,
     pub total_memory_mb: u64,
+    /// CPU architecture (`std::env::consts::ARCH`: x86_64, aarch64, ...).
+    ///
+    /// Recorded so capability decisions that depend on the instruction set
+    /// (e.g. whether an AI runtime ships a usable build for this target) can be
+    /// explained to the user instead of failing cryptically.
+    pub arch: String,
     pub has_discrete_gpu: bool,
     pub hw_decode: Vec<String>,
     pub hw_encode: Vec<String>,
@@ -156,6 +162,7 @@ pub fn probe() -> HardwareProfile {
         logical_cpus: logical,
         physical_cpus: physical,
         total_memory_mb,
+        arch: std::env::consts::ARCH.to_string(),
         has_discrete_gpu: !hw_encode.is_empty() || !hw_decode.is_empty(),
         hw_decode,
         hw_encode,
@@ -207,7 +214,10 @@ pub fn find_binary(name: &str) -> Option<std::path::PathBuf> {
                 exe_dir.join("resources").join(name),
                 exe_dir.join("resources").join(format!("{name}.exe")),
                 exe_dir.join("resources").join("bin").join(name),
-                exe_dir.join("resources").join("bin").join(format!("{name}.exe")),
+                exe_dir
+                    .join("resources")
+                    .join("bin")
+                    .join(format!("{name}.exe")),
             ];
             for candidate in candidates {
                 if candidate.is_file() {
@@ -224,8 +234,16 @@ pub fn find_binary(name: &str) -> Option<std::path::PathBuf> {
             cwd.join(format!("{name}.exe")),
             cwd.join("bin").join(name),
             cwd.join("bin").join(format!("{name}.exe")),
-            cwd.join("apps").join("desktop").join("src-tauri").join("bin").join(name),
-            cwd.join("apps").join("desktop").join("src-tauri").join("bin").join(format!("{name}.exe")),
+            cwd.join("apps")
+                .join("desktop")
+                .join("src-tauri")
+                .join("bin")
+                .join(name),
+            cwd.join("apps")
+                .join("desktop")
+                .join("src-tauri")
+                .join("bin")
+                .join(format!("{name}.exe")),
         ];
         for candidate in candidates {
             if candidate.is_file() {
@@ -390,6 +408,7 @@ mod tests {
             logical_cpus: 4,
             physical_cpus: 2,
             total_memory_mb: 4096,
+            arch: "x86_64".into(),
             has_discrete_gpu: false,
             hw_decode: vec![],
             hw_encode: vec![],

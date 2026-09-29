@@ -124,7 +124,9 @@ pub fn apply_cpu_color_rgba8(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use yx_detect::{HardwareProfile, PerformancePolicy, PerformanceTier, PreviewScale, ProxyPreset};
+    use yx_detect::{
+        HardwareProfile, PerformancePolicy, PerformanceTier, PreviewScale, ProxyPreset,
+    };
 
     fn potato_policy() -> PerformancePolicy {
         PerformancePolicy {
@@ -170,6 +172,7 @@ mod tests {
             logical_cpus: 8,
             physical_cpus: 4,
             total_memory_mb: 16000,
+            arch: "x86_64".into(),
             has_discrete_gpu: true,
             hw_decode: vec!["cuda".into()],
             hw_encode: vec!["h264_nvenc".into()],

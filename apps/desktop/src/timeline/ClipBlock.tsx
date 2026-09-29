@@ -47,6 +47,8 @@ type Props = {
     partner?: IndexedObstacle[] | null;
   } | null;
   editMode?: EditMode;
+  /** Project frame rate. The razor snaps to this grid, not a fixed 30 fps. */
+  frameRate?: number;
   maxMediaDuration?: number;
   /** Live draft from parent while a linked partner is being dragged or resized. */
   previewDraft?: {
@@ -84,6 +86,7 @@ function ClipBlockImpl({
   anchors,
   obstacles = null,
   editMode = "normal",
+  frameRate = 30,
   maxMediaDuration = Infinity,
   previewDraft = null,
   onEdit,
@@ -157,7 +160,8 @@ function ClipBlockImpl({
         ?.getBoundingClientRect();
       const x = rect ? e.clientX - rect.left : e.nativeEvent.offsetX;
       const rawAt = start + x / view.pxPerSec;
-      const frameDur = 1 / 30;
+      const fps = frameRate > 1 && Number.isFinite(frameRate) ? frameRate : 30;
+      const frameDur = 1 / fps;
       const quantized = Math.round(rawAt / frameDur) * frameDur;
       const at = Number(quantized.toFixed(4));
       onEdit({

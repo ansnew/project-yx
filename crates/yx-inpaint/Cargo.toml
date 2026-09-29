@@ -1,0 +1,67 @@
+[package]
+name = "yx-inpaint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "AI object/logo/text removal: engine abstraction, ROI extraction, CPU streaming inpainting"
+
+[features]
+default = []
+# LaMa (ONNX) CPU inference. OFF by default so that:
+#   * a plain `cargo build` never needs to fetch ONNX Runtime binaries, and
+#   * a machine without the model still builds and runs the fallback engine.
+# Enable with `--features lama` (and see models/README for the weights).
+lama = ["dep:ort"]
+
+[dependencies]
+yx-detect = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+
+# ONNX Runtime bindings, used ONLY by `LaMaCpuEngine`. Optional on purpose:
+# it pulls native binaries at build time, which must never be a hard
+# requirement for building the editor.
+# NOTE: ort 2.x is only published as a release candidate at time of writing
+# (no stable 2.0 on crates.io). Pinned explicitly. This is exactly why the
+# dependency is optional and off by default — an rc dependency must never be
+# forced onto everyone who just wants to build the editor.
+# `download-binaries` fetches the runtime over HTTPS, and ort 2.x makes the
+# TLS backend an explicit choice: without one the build fails with a
+# compile_error. `tls-rustls` is pure Rust (no system OpenSSL/Schannel
+# headers), so it behaves the same on Windows, Linux and macOS CI.
+# Swap to `tls-native` / `tls-native-vendored` if you prefer the platform
+# stack (and already have OpenSSL dev headers on Linux).
+#
+# `std` is REQUIRED: without it ort has no `commit_from_file` at all (the
+# method is cfg-gated), so the engine cannot load weights from disk.
+# `copy-dylibs` is deliberately NOT enabled: on Windows it emits a 0-byte
+# `DirectML.dll` next to the binary, which SHADOWS the real system DLL and
+# makes every executable in that directory fail to start with
+# STATUS_INVALID_IMAGE_HASH (0xC0000020). ort-sys already links onnxruntime
+# statically from its downloaded package, so nothing needs copying.
+#
+# `ndarray` is deliberately NOT enabled: ort declares it with
+# default-features = false, and its ndarray glue then fails to compile
+# (missing `NdFloat`, which lives behind `std`). We build tensors straight
+# from `Vec<f32>`, so the extra dependency buys nothing.
+ort = { version = "2.0.0-rc.13", default-features = false, features = [
+    "std",
+    "download-binaries",
+    "tls-rustls",
+], optional = true }
+
+# User-initiated, resumable model downloader (see `download.rs`). Offline-first
+# by design: the URL is ALWAYS supplied by the user/UI — never hardcoded — so
+# this adds network ability only when the user explicitly asks to fetch a model
+# they have chosen to trust. Streaming + HTTP Range resume; pause/delete mid-flight.
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls",
+    "stream",
+] }
+futures-util = "0.3"
+tokio = { version = "1", features = ["sync", "time"] }
+
+[dev-dependencies]

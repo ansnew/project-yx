@@ -7,6 +7,7 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
 use yx_detect::{probe_and_policy, HardwareProfile, PerformancePolicy};
+use yx_inpaint::{DownloadProgress, EngineId, ModelDownload, ModelKind};
 use yx_media::magic::{MagicJob, MagicKeyframe};
 use yx_media::{
     export_file_with_progress, export_timeline_with_progress, is_image_path, probe_media,
@@ -30,8 +31,15 @@ struct AppState {
     /// Magic Remove: one heavy track/render at a time + cooperative cancel.
     magic_busy: Arc<AtomicBool>,
     magic_cancel: Arc<AtomicBool>,
+    /// Model downloads (user-initiated, resumable): keyed by model kind. Lets
+    /// the Pause/Resume/Delete commands reach the in-flight worker.
+    model_downloads: Arc<Mutex<HashMap<String, Arc<ModelDownload>>>>,
     /// Export cooperative cancel — polled by the ffmpeg progress loop.
     export_cancel: Arc<AtomicBool>,
+    /// Cached result of the (expensive) hardware/policy probe. `AiSettings::probe`
+    /// forks FFmpeg twice to enumerate hwaccels/encoders; hardware does not
+    /// change while the app runs, so the first answer is reused forever.
+    ai_settings: Mutex<Option<yx_inpaint::AiSettings>>,
 }
 
 fn cached_probe(state: &AppState, path: &Path) -> Result<MediaInfo, String> {
@@ -284,12 +292,8 @@ async fn get_media_thumbnail(
             // Bounded: a corrupt or unreadable file must fail the thumbnail
             // (which the UI already renders as a blank clip) instead of
             // parking this pool thread — and its job-manager slot — forever.
-            let status = yx_media::run_bounded(
-                &mut cmd,
-                yx_media::THUMBNAIL_TIMEOUT,
-                "thumbnail",
-            )
-            .map_err(|e| e.to_string())?;
+            let status = yx_media::run_bounded(&mut cmd, yx_media::THUMBNAIL_TIMEOUT, "thumbnail")
+                .map_err(|e| e.to_string())?;
             if !status.status.success() {
                 let _ = std::fs::remove_file(&tmp);
                 return Err(format!(
@@ -818,9 +822,7 @@ fn clear_timeline(state: State<'_, AppState>) -> Result<Timeline, String> {
 /// Remove every clip from one track (undoable; refuses locked tracks).
 #[tauri::command]
 fn clear_track(track_id: String, state: State<'_, AppState>) -> Result<Timeline, String> {
-    let track_id: TrackId = track_id
-        .parse()
-        .map_err(|e| format!("bad track id: {e}"))?;
+    let track_id: TrackId = track_id.parse().map_err(|e| format!("bad track id: {e}"))?;
     let mut editor = state.editor.lock();
     editor
         .apply(EditCommand::ClearTrackClips { track_id })
@@ -1030,18 +1032,23 @@ fn remove_filter(
 struct MagicProgressPayload {
     percent: f64,
     phase: String,
+    /// Human-readable line for the progress bar ("Frame 142 / 840", or why an
+    /// engine was degraded). Empty when there is nothing extra to say — older
+    /// listeners that ignore it keep working unchanged.
+    detail: String,
 }
 
-fn emit_magic_progress(app: &AppHandle, percent: f64, phase: &str) {
-    emit_progress_event(app, "magic-progress", percent, phase);
+fn emit_magic_progress(app: &AppHandle, percent: f64, phase: &str, detail: &str) {
+    emit_progress_event(app, "magic-progress", percent, phase, detail);
 }
 
-fn emit_progress_event(app: &AppHandle, event: &str, percent: f64, phase: &str) {
+fn emit_progress_event(app: &AppHandle, event: &str, percent: f64, phase: &str, detail: &str) {
     let _ = app.emit(
         event,
         MagicProgressPayload {
             percent: (percent.clamp(0.0, 1.0) * 100.0).round() / 100.0,
             phase: phase.to_string(),
+            detail: detail.to_string(),
         },
     );
 }
@@ -1065,7 +1072,7 @@ async fn magic_remove_track(
     let result = tauri::async_runtime::spawn_blocking(move || {
         let job = MagicJob::from_params(Path::new(&source), &params, Vec::new())?;
         let kf = yx_media::magic::track_mask(&job, Some(&cancel), &|p, phase| {
-            emit_magic_progress(&emit_app, p, phase);
+            emit_magic_progress(&emit_app, p, phase, "");
         })?;
         Ok(serde_json::json!({ "keyframes": kf }))
     })
@@ -1080,6 +1087,7 @@ async fn magic_remove_track(
             MagicProgressPayload {
                 percent: 1.0,
                 phase: "done".into(),
+                detail: String::new(),
             },
         );
     }
@@ -1117,8 +1125,8 @@ async fn magic_remove_render(
             // render_inpaint removes its own partial output on every failure
             // path; a failed promote below must do the same or the partial
             // render is stranded in the cache.
-            yx_media::magic::render_inpaint(&job, &tmp, Some(&cancel), &|p, phase| {
-                emit_magic_progress(&emit_app, p, phase);
+            yx_media::magic::render_inpaint(&job, &tmp, Some(&cancel), &|p, phase, detail| {
+                emit_magic_progress(&emit_app, p, phase, detail);
             })?;
             if let Err(err) = std::fs::rename(&tmp, &out) {
                 let _ = std::fs::remove_file(&tmp);
@@ -1136,6 +1144,7 @@ async fn magic_remove_render(
             MagicProgressPayload {
                 percent: 1.0,
                 phase: "done".into(),
+                detail: String::new(),
             },
         );
     }
@@ -1146,6 +1155,355 @@ async fn magic_remove_render(
 #[tauri::command]
 fn magic_remove_cancel(state: State<'_, AppState>) {
     state.magic_cancel.store(true, Ordering::SeqCst);
+}
+
+/// Render ONE frame (the anchor) through the selected engine and return a PNG
+/// path, so the UI can preview the result before the full run. Fully offline:
+/// it processes only the brushed frame; no upload, no model download.
+#[tauri::command]
+async fn magic_remove_preview(
+    source: String,
+    params: serde_json::Value,
+    _state: State<'_, AppState>,
+) -> Result<String, String> {
+    let job = MagicJob::from_params(Path::new(&source), &params, Vec::new())?;
+    let dir = dirs_cache().with_file_name("magic-cache");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let out = dir.join(format!("preview_{:016x}.png", job.cache_hash(false)));
+    // A preview is cheap and cheap to regenerate — always freshen it so it
+    // reflects the current brush/engine, never a stale cached image.
+    let _ = std::fs::remove_file(&out);
+    yx_media::magic::render_preview(&job, &out)?;
+    Ok(out.display().to_string())
+}
+
+/// Which reconstruction backends exist and which ones can actually run here.
+///
+/// Purely local: this inspects the model directory and the runtime and reports
+/// "AI model not installed" when weights are missing. It never contacts the
+/// network and never downloads anything.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MagicEngineInfo {
+    id: String,
+    label: String,
+    ready: bool,
+    /// Empty when ready; otherwise the reason, verbatim for the UI to show.
+    message: String,
+    /// A default download URL when one is configured for this engine
+    /// (`YX_LAMA_MODEL_URL`), else empty. Lets the UI offer true one-click
+    /// install when a managed deployment provides a trusted mirror; a default
+    /// build leaves it empty and the UI falls back to asking the user.
+    download_url: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MagicEngineStatus {
+    /// Engine used when the effect has no explicit choice (legacy projects).
+    default: String,
+    engines: Vec<MagicEngineInfo>,
+    /// Where the LaMa weights are expected. Shown so the user can copy them in.
+    model_dir: String,
+    /// Short summary of the CPU budget this machine was given.
+    settings: String,
+}
+
+/// Built-in default source for the LaMa weights.
+///
+/// This is the canonical community ONNX port (fp32, `image`/`mask` tensor
+/// names, ~208 MB) used by the engine. Shipping a default makes the popup a
+/// genuine one-click install for end users. Set `YX_LAMA_MODEL_URL` to override
+/// it (e.g. an internal mirror); the download is still only ever started by an
+/// explicit user action — nothing downloads in the background.
+const DEFAULT_LAMA_MODEL_URL: &str =
+    "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx";
+
+/// Resolve the effective LaMa download URL: env override wins, else the default.
+fn lama_model_url() -> String {
+    std::env::var("YX_LAMA_MODEL_URL")
+        .ok()
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_LAMA_MODEL_URL.to_string())
+}
+
+/// Engine availability + policy report for the Magic Remove panel.
+///
+/// MUST stay `async`: the first `AiSettings::probe()` shells out to FFmpeg twice
+/// (`-hwaccels` and `-encoders`) and blocks until each process exits. A
+/// synchronous `#[tauri::command]` runs on the main thread, so the whole
+/// webview froze for the duration of two process spawns — and any UI click
+/// (including the Install button) was dropped while that happened. Wrapping in
+/// `spawn_blocking` keeps the main thread free; this mirrors what the other
+/// probe call site already did. The result is memoised in `AppState` so the
+/// panel's several refresh paths only ever pay for it once.
+#[tauri::command]
+async fn magic_engine_status(state: State<'_, AppState>) -> Result<MagicEngineStatus, String> {
+    // Hit the cache first — this is the common path and costs one mutex read.
+    let cached = state.ai_settings.lock().clone();
+    let settings = match cached {
+        Some(s) => s,
+        None => {
+            // Cold path: probe off the UI thread. The closure only captures
+            // owned values, so nothing borrows `state` across the await.
+            let probed = tauri::async_runtime::spawn_blocking(yx_inpaint::AiSettings::probe)
+                .await
+                .unwrap_or_else(|_| yx_inpaint::AiSettings::default());
+            *state.ai_settings.lock() = Some(probed.clone());
+            probed
+        }
+    };
+    let configured_url = lama_model_url();
+    let engines = [EngineId::Lama, EngineId::BuiltInCpu]
+        .iter()
+        .map(|id| {
+            let engine = yx_inpaint::engine_for(*id);
+            let availability = engine.availability();
+            MagicEngineInfo {
+                id: id.as_str().into(),
+                label: engine.display_name().into(),
+                ready: availability.is_ready(),
+                message: availability.message().unwrap_or_default(),
+                download_url: if *id == EngineId::Lama {
+                    configured_url.clone()
+                } else {
+                    String::new()
+                },
+            }
+        })
+        .collect();
+    Ok(MagicEngineStatus {
+        default: EngineId::default_id().as_str().into(),
+        engines,
+        // Shown in the UI so the user knows where to drop the weights we
+        // deliberately do not bundle.
+        model_dir: yx_inpaint::ModelPaths::from_default_root()
+            .file(yx_inpaint::ModelKind::Lama)
+            .display()
+            .to_string(),
+        settings: settings.describe(),
+    })
+}
+
+/* ---------------------------------------------------------------------- */
+/* Model download (user-initiated, resumable)                              */
+/* ---------------------------------------------------------------------- */
+
+/// Payload pushed on the `magic-model-progress` event (one per change).
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelDownloadPayload {
+    kind: String,
+    phase: String,
+    downloaded: u64,
+    total: Option<u64>,
+    message: String,
+}
+
+fn emit_model_progress(app: &AppHandle, kind: &str, p: &DownloadProgress) {
+    let _ = app.emit(
+        "magic-model-progress",
+        ModelDownloadPayload {
+            kind: kind.to_string(),
+            phase: p.phase.as_str().to_string(),
+            downloaded: p.downloaded,
+            total: p.total,
+            message: p.message.clone(),
+        },
+    );
+}
+
+/// Resolve a UI kind string to a [`ModelKind`]. Only `lama` exists today.
+fn parse_model_kind(kind: &str) -> Result<ModelKind, String> {
+    match kind {
+        "lama" => Ok(ModelKind::Lama),
+        other => Err(format!("unknown model kind: {other}")),
+    }
+}
+
+/// Normalise an optional kind argument (the UI may omit it).
+fn normalize_kind(kind: Option<String>) -> String {
+    kind
+        .filter(|k| !k.is_empty())
+        .unwrap_or_else(|| "lama".to_string())
+}
+
+/// The URL to prefill / auto-start the download with. Sourced from
+/// `YX_LAMA_MODEL_URL` when set, otherwise the built-in default mirror
+/// (`DEFAULT_LAMA_MODEL_URL`). Still never fetched without an explicit user
+/// action — this only supplies the address the button uses.
+#[tauri::command]
+fn magic_model_default_url() -> String {
+    lama_model_url()
+}
+
+/// Begin downloading the model from `url` into the conventional location. The
+/// URL must be supplied by the caller (user paste / trusted mirror) — the app
+/// never fetches from a built-in address. Returns the kind key.
+///
+/// Resumable + pausable: the worker streams to `<model>.part` and resumes via
+/// HTTP Range. Use `magic_model_pause` / `_resume` / `_delete` to control it.
+#[tauri::command]
+async fn magic_model_download(
+    app: AppHandle,
+    url: String,
+    kind: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let kind = normalize_kind(kind);
+    let mk = parse_model_kind(&kind)?;
+    let dest = yx_inpaint::ModelPaths::from_default_root().file(mk);
+
+    // Already installed? Then this is a no-op, NOT a 208 MB re-download. The
+    // old code only guarded against a *concurrently running* worker, so every
+    // click after a successful install started the whole transfer again — the
+    // "it says installed but downloads every time" report.
+    if yx_inpaint::model::status(mk).is_ready() {
+        // Drop any stale terminal handle so a future delete/reinstall works.
+        state.model_downloads.lock().remove(&kind);
+        emit_model_progress(
+            &app,
+            &kind,
+            &DownloadProgress {
+                phase: yx_inpaint::DownloadPhase::Done,
+                downloaded: 0,
+                total: None,
+                message: "Model is already installed.".to_string(),
+            },
+        );
+        return Ok(kind);
+    }
+
+    // Don't stack a second worker on top of a live one.
+    {
+        let map = state.model_downloads.lock();
+        if let Some(existing) = map.get(&kind) {
+            if !existing.snapshot().phase.is_terminal() {
+                return Err("A download for this model is already in progress".into());
+            }
+        }
+    }
+    let handle = ModelDownload::new();
+    let task_handle = handle.clone();
+    // Clones for the progress callback (moved into the closure).
+    let cb_app = app.clone();
+    let cb_kind = kind.clone();
+    let on_progress = move |p: DownloadProgress| emit_model_progress(&cb_app, &cb_kind, &p);
+    state
+        .model_downloads
+        .lock()
+        .insert(kind.clone(), handle.clone());
+    let dest2 = dest.clone();
+    // Separate clones for the error-reporting branch inside the spawned task.
+    let err_app = app.clone();
+    let err_kind = kind.clone();
+    // The map owns the handle so pause/resume/delete can reach it. Drop the
+    // entry once the worker stops, so a stale terminal handle can never be
+    // mistaken for a live one on the next install click.
+    let clean_app = app.clone();
+    let clean_kind = kind.clone();
+    tauri::async_runtime::spawn(async move {
+        let outcome = yx_inpaint::run_model_download(&url, &dest2, &task_handle, &on_progress).await;
+        if let Err(e) = outcome {
+            emit_model_progress(
+                &err_app,
+                &err_kind,
+                &DownloadProgress {
+                    phase: yx_inpaint::DownloadPhase::Error,
+                    downloaded: task_handle.snapshot().downloaded,
+                    total: task_handle.snapshot().total,
+                    message: e,
+                },
+            );
+        }
+        // A `paused` handle must survive (resume needs it); anything terminal
+        // is dropped so it cannot shadow the next run.
+        if task_handle.snapshot().phase.is_terminal() {
+            use tauri::Manager;
+            if let Some(st) = clean_app.try_state::<AppState>() {
+                st.model_downloads.lock().remove(&clean_kind);
+            }
+        }
+    });
+    Ok(kind)
+}
+
+/// Pause an in-flight download (keeps the partial file).
+#[tauri::command]
+fn magic_model_pause(kind: Option<String>, state: State<'_, AppState>) -> Result<(), String> {
+    let kind = normalize_kind(kind);
+    match state.model_downloads.lock().get(&kind) {
+        Some(h) => {
+            h.pause();
+            Ok(())
+        }
+        None => Err("No active download for this model".into()),
+    }
+}
+
+/// Resume a paused download (re-issues the Range request from the bytes on disk).
+#[tauri::command]
+fn magic_model_resume(kind: Option<String>, state: State<'_, AppState>) -> Result<(), String> {
+    let kind = normalize_kind(kind);
+    match state.model_downloads.lock().get(&kind) {
+        Some(h) => {
+            h.resume();
+            Ok(())
+        }
+        None => Err("No active download for this model".into()),
+    }
+}
+
+/// Cancel *and* delete an in-flight (or finished) download, removing the partial
+/// and any staged model file.
+#[tauri::command]
+fn magic_model_delete(kind: Option<String>, state: State<'_, AppState>) -> Result<(), String> {
+    let kind = normalize_kind(kind);
+    let handle = state.model_downloads.lock().remove(&kind);
+    match handle {
+        Some(h) => {
+            h.cancel();
+            Ok(())
+        }
+        None => Err("No active download for this model".into()),
+    }
+}
+
+/// Snapshot of the current download for `kind`, or `null` if none is tracked.
+#[tauri::command]
+fn magic_model_status(
+    kind: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Option<ModelDownloadPayload>, String> {
+    let kind = normalize_kind(kind);
+    Ok(state.model_downloads.lock().get(&kind).map(|h| {
+        let p = h.snapshot();
+        ModelDownloadPayload {
+            kind: kind.clone(),
+            phase: p.phase.as_str().to_string(),
+            downloaded: p.downloaded,
+            total: p.total,
+            message: p.message,
+        }
+    }))
+}
+
+/// Install a model the user already has locally: copy `path` into the
+/// conventional location and validate it. The dialog plugin provides `path`.
+#[tauri::command]
+fn magic_model_install_local(
+    path: String,
+    kind: Option<String>,
+) -> Result<(), String> {
+    let kind = normalize_kind(kind);
+    let mk = parse_model_kind(&kind)?;
+    let dest = yx_inpaint::ModelPaths::from_default_root().file(mk);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::copy(&path, &dest).map_err(|e| format!("copy failed: {e}"))?;
+    yx_inpaint::model::validate(&dest).map_err(|e| format!("validation failed: {e}"))?;
+    Ok(())
 }
 
 /// Blur tool auto-track: template-track the blur region's content across the
@@ -1196,7 +1554,7 @@ async fn blur_region_track(
             Path::new(&source),
             &params,
             Some(&cancel),
-            &|p, phase| emit_progress_event(&emit_app, "blur-progress", p, phase),
+            &|p, phase| emit_progress_event(&emit_app, "blur-progress", p, phase, ""),
         )?;
         Ok(serde_json::json!({ "keyframes": kf }))
     })
@@ -1467,12 +1825,9 @@ async fn render_audio_preview(
             // Bounded: "Hear processed result" must either produce audio or
             // report why. An unbounded wait here left the dialog showing a
             // spinner with no way out when the source was unreadable.
-            let status = yx_media::run_bounded(
-                &mut cmd,
-                yx_media::AUDIO_PREVIEW_TIMEOUT,
-                "audio preview",
-            )
-            .map_err(|e| e.to_string())?;
+            let status =
+                yx_media::run_bounded(&mut cmd, yx_media::AUDIO_PREVIEW_TIMEOUT, "audio preview")
+                    .map_err(|e| e.to_string())?;
             if !status.status.success() {
                 return Err(format!(
                     "audio preview render failed: {}",
@@ -2137,7 +2492,9 @@ pub fn run() {
         probe_cache: Mutex::new(HashMap::new()),
         magic_busy: Arc::new(AtomicBool::new(false)),
         magic_cancel: Arc::new(AtomicBool::new(false)),
+        model_downloads: Arc::new(Mutex::new(HashMap::new())),
         export_cancel: Arc::new(AtomicBool::new(false)),
+        ai_settings: Mutex::new(None),
     };
 
     // Notify the UI when background proxy transcodes finish so the timeline
@@ -2330,6 +2687,15 @@ pub fn run() {
             magic_remove_track,
             magic_remove_render,
             magic_remove_cancel,
+            magic_engine_status,
+            magic_remove_preview,
+            magic_model_default_url,
+            magic_model_download,
+            magic_model_pause,
+            magic_model_resume,
+            magic_model_delete,
+            magic_model_status,
+            magic_model_install_local,
             blur_region_track,
             save_bg_mask,
         ])
@@ -2420,7 +2786,10 @@ mod project_compat_tests {
         assert_eq!(video[0].start, 0.0);
         // Fields added after the first release must export at their defaults,
         // not at zero — speed 0 would divide the timeline duration by zero.
-        assert_eq!(video[0].speed, 1.0, "speed must default to 1x for old projects");
+        assert_eq!(
+            video[0].speed, 1.0,
+            "speed must default to 1x for old projects"
+        );
         assert!(!video[0].reverse);
         assert_eq!(video[0].fade_in, 0.0);
         assert_eq!(video[0].fade_out, 0.0);

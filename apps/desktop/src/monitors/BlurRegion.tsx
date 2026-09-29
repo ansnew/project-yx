@@ -26,6 +26,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { usePlayheadTime } from "../playback/playbackClock";
+import { DraggableToolPanel } from "./DraggableToolPanel";
 import { mediaTimeForClip, type Clip } from "../timeline/types";
 import {
   regionStateAt,
@@ -612,11 +613,11 @@ export function BlurRegionOverlay({
             </div>
           </div>
           {/* Control panel (magic-panel conventions) */}
-          <div
-            className="magic-panel br-panel"
-            onPointerDown={(e) => e.stopPropagation()}
-            onWheel={(e) => e.stopPropagation()}
-            onDoubleClick={(e) => e.stopPropagation()}
+          <DraggableToolPanel
+            storageKey="blur-region"
+            title="Blur region"
+            className="br-panel"
+            onClose={onDone}
           >
             <div className="magic-row">
               <div className="magic-modes" role="group" aria-label="Region shape">
@@ -741,7 +742,7 @@ export function BlurRegionOverlay({
                 <div style={{ width: `${Math.round(busy.percent * 100)}%` }} />
               </div>
             )}
-          </div>
+          </DraggableToolPanel>
         </>
       )}
     </>

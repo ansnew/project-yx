@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { ContextMenuPopup, type ContextMenuItem } from "../ui/ContextMenu";
 import {
@@ -35,6 +35,14 @@ type Props = {
   filters: FilterInstance[];
   /** Expand this filter when set (e.g. after Apply). */
   focusFilterId?: string | null;
+  /** The clip the Project Monitor is currently previewing (the one under the
+   * playhead). Selecting a clip in the timeline does NOT move the playhead, so
+   * this panel and the monitor can legitimately point at different clips — and
+   * then every edit here is invisible, which reads as "the controls do
+   * nothing". Null when the monitor shows no clip. */
+  previewClipId?: string | null;
+  /** Park the playhead on this clip so the monitor shows it. */
+  onShowInMonitor?: (clipId: string) => void;
   fill?: boolean;
   /** `params` is a PATCH of the changed keys (or a full replacement when
    * `replace` is true — "Reset to default"). The app merges patches into the
@@ -55,6 +63,8 @@ export function EffectInspector({
   clipRole,
   filters,
   focusFilterId = null,
+  previewClipId = null,
+  onShowInMonitor,
   fill = false,
   onUpdate,
   onToggle,
@@ -68,6 +78,44 @@ export function EffectInspector({
   } | null>(null);
   /** One-shot: only auto-expand when focusFilterId newly changes. */
   const lastFocusIdRef = useRef<string | null>(null);
+  const inspectorRef = useRef<HTMLElement | null>(null);
+  const inspectorDragRef = useRef<{
+    startX: number;
+    startY: number;
+    baseX: number;
+    baseY: number;
+  } | null>(null);
+  const [inspectorOffset, setInspectorOffset] = useState({ dx: 0, dy: 0 });
+
+  function onInspectorDragStart(e: ReactPointerEvent<HTMLElement>) {
+    if ((e.target as HTMLElement).closest("button, input, select, textarea")) return;
+    e.preventDefault();
+    inspectorDragRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      baseX: inspectorOffset.dx,
+      baseY: inspectorOffset.dy,
+    };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  }
+
+  function onInspectorDragMove(e: ReactPointerEvent<HTMLElement>) {
+    const drag = inspectorDragRef.current;
+    if (!drag) return;
+    setInspectorOffset({
+      dx: drag.baseX + e.clientX - drag.startX,
+      dy: drag.baseY + e.clientY - drag.startY,
+    });
+  }
+
+  function onInspectorDragEnd(e: ReactPointerEvent<HTMLElement>) {
+    inspectorDragRef.current = null;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // Pointer capture may already be released.
+    }
+  }
 
   useEffect(() => {
     setExpandedId(null);
@@ -95,9 +143,23 @@ export function EffectInspector({
 
   if (!clipId) {
     return (
-      <aside className={`effect-inspector ${fill ? "fill" : ""}`}>
-        <header className="ei-header">
+      <aside
+        ref={inspectorRef}
+        className={`effect-inspector draggable-effect-inspector ${fill ? "fill" : ""}`}
+        style={{ transform: `translate(${inspectorOffset.dx}px, ${inspectorOffset.dy}px)` }}
+      >
+        <header
+          className="ei-header ei-drag-header"
+          onPointerDown={onInspectorDragStart}
+          onPointerMove={onInspectorDragMove}
+          onPointerUp={onInspectorDragEnd}
+          onPointerCancel={onInspectorDragEnd}
+          onDoubleClick={() => setInspectorOffset({ dx: 0, dy: 0 })}
+          title="Drag to move Effect Controls. Double-click to reset."
+        >
+          <span className="ei-drag-grip" aria-hidden>::</span>
           <span className="ei-title">Effect Controls</span>
+          <span className="ei-drag-hint">drag</span>
         </header>
         <p className="ei-hint">Select a timeline clip to edit applied effects.</p>
       </aside>
@@ -127,15 +189,48 @@ export function EffectInspector({
     : [];
 
   return (
-    <aside className={`effect-inspector ${fill ? "fill" : ""}`}>
-      <header className="ei-header">
+    <aside
+      ref={inspectorRef}
+      className={`effect-inspector draggable-effect-inspector ${fill ? "fill" : ""}`}
+      style={{ transform: `translate(${inspectorOffset.dx}px, ${inspectorOffset.dy}px)` }}
+    >
+      <header
+        className="ei-header ei-drag-header"
+        onPointerDown={onInspectorDragStart}
+        onPointerMove={onInspectorDragMove}
+        onPointerUp={onInspectorDragEnd}
+        onPointerCancel={onInspectorDragEnd}
+        onDoubleClick={() => setInspectorOffset({ dx: 0, dy: 0 })}
+        title="Drag to move Effect Controls. Double-click to reset."
+      >
+        <span className="ei-drag-grip" aria-hidden>::</span>
         <span className="ei-title">Effect Controls</span>
+        <span className="ei-drag-hint">drag</span>
         <span className="ei-count" aria-label={`${filters.length} effects`}>
           {filters.length}
         </span>
         {clipRole && <span className="ei-role">{clipRole}</span>}
       </header>
       {clipName && <p className="ei-clip-name" title={clipName}>{clipName}</p>}
+
+      {/* This panel edits the SELECTED clip; the Project Monitor previews the
+          clip under the PLAYHEAD, and selecting a clip does not move the
+          playhead. When the two differ every edit below is invisible — which
+          is indistinguishable from "the controls do nothing". Say it, and give
+          the one-click way out. */}
+      {clipId && previewClipId !== clipId && (
+        <div className="ei-offpreview">
+          <p>
+            The playhead is on another clip, so the monitor is not showing this
+            one — changes here will not be visible until it is.
+          </p>
+          {onShowInMonitor && (
+            <button type="button" onClick={() => onShowInMonitor(clipId)}>
+              Show in monitor
+            </button>
+          )}
+        </div>
+      )}
 
       {filters.length === 0 ? (
         <div className="ei-empty">

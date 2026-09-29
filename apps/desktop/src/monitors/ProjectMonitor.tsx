@@ -54,6 +54,9 @@ type Props = {
   aspect: PreviewAspect;
   onAspect: (a: PreviewAspect) => void;
   videoRef: RefObject<HTMLVideoElement | null>;
+  /** Bind both decode slots. Index 0 starts visible; the parent swaps which
+   * one `videoRef` points at when a preloaded cut is ready. */
+  onBindVideoSlot?: (index: 0 | 1, el: HTMLVideoElement | null) => void;
   /** Optional hidden/secondary video ref preserved for backwards compatibility */
   shadowVideoRef?: RefObject<HTMLVideoElement | null>;
   /** Still-image preview element (image/gif clips). */
@@ -355,6 +358,7 @@ export function ProjectMonitor({
   aspect,
   onAspect,
   videoRef,
+  onBindVideoSlot,
   imageRef,
   previewIsImage = false,
   audioRef,
@@ -421,6 +425,14 @@ export function ProjectMonitor({
 }: Props) {
   const tiktok = aspect === "tiktok";
   const frameRef = useRef<HTMLDivElement | null>(null);
+  const bindSlot0 = useCallback(
+    (el: HTMLVideoElement | null) => onBindVideoSlot?.(0, el),
+    [onBindVideoSlot],
+  );
+  const bindSlot1 = useCallback(
+    (el: HTMLVideoElement | null) => onBindVideoSlot?.(1, el),
+    [onBindVideoSlot],
+  );
   const [fullView, setFullView] = useState(false);
   const [ctx, setCtx] = useState<{ x: number; y: number } | null>(null);
 
@@ -1761,7 +1773,7 @@ export function ProjectMonitor({
             />
           ))}
           <video
-            ref={videoRef}
+            ref={bindSlot0}
             className="monitor-video"
             playsInline
             muted
@@ -1771,6 +1783,22 @@ export function ProjectMonitor({
             // the BG-key/blur previews can read pixels. Without this,
             // drawImage from the cross-origin asset origin poisons the
             // canvas and getImageData throws — blanking the monitor.
+            crossOrigin="anonymous"
+            onClick={onVideoClick}
+            onLoadedMetadata={(e) => onVisualMetadata(e.currentTarget)}
+            style={{
+              display: previewMode === "video" && previewSrc && !previewIsImage ? "block" : "none",
+              visibility: keyPreviewActive ? "hidden" : undefined,
+              cursor: eyedropActive ? "crosshair" : transformEnabled ? "move" : undefined,
+              background: layers.length > 0 ? "transparent" : undefined,
+            }}
+          />
+          <video
+            ref={bindSlot1}
+            className="monitor-video"
+            playsInline
+            muted
+            preload="auto"
             crossOrigin="anonymous"
             onClick={onVideoClick}
             onLoadedMetadata={(e) => onVisualMetadata(e.currentTarget)}
@@ -1928,6 +1956,7 @@ export function ProjectMonitor({
               clip={magicClip}
               frameSize={frameSize}
               content={content}
+              source={magicClip.media_path}
               params={magicParams}
               busy={magicBusy}
               status={magicStatus}
@@ -2502,7 +2531,7 @@ const MonitorLayer = memo(function MonitorLayer({
       if (!v || v.paused || v.seeking || v.readyState < 1) return;
       const want = mediaTimeForClip(clip, playbackClock.get());
       try {
-        if (Math.abs(v.currentTime - want) > 0.5) {
+        if (Math.abs(v.currentTime - want) > 0.12) {
           v.currentTime = want;
         }
       } catch {

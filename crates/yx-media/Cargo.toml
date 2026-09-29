@@ -7,6 +7,7 @@ description = "FFmpeg probe/decode/encode helpers for Project YX"
 
 [dependencies]
 yx-detect = { workspace = true }
+yx-inpaint = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

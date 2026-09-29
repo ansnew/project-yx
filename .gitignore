@@ -82,6 +82,14 @@ Desktop.ini
 *.swp
 *~
 
+# Windows / MSVC linker + debug artifacts (generated next to the binary)
+*.pdb
+*.ilk
+*.exp
+*.obj
+*.i
+*.res
+
 # Local notes / scratch (optional personal files)
 *.local.md
 .scratch/

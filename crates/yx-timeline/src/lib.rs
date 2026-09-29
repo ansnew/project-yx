@@ -1004,16 +1004,17 @@ impl TimelineEditor {
                 let mut secondary = None;
                 if sync_linked {
                     if let Some(link) = linked {
-                        if let Ok((rid, _)) = self.split_one(link, at) {
-                            // Re-link the right-hand pair.
-                            if let Ok((t, i)) = self.timeline.find_clip_mut(right_id) {
-                                t.clips[i].linked_clip_id = Some(rid);
-                            }
-                            if let Ok((t, i)) = self.timeline.find_clip_mut(rid) {
-                                t.clips[i].linked_clip_id = Some(right_id);
-                            }
-                            secondary = Some(rid);
+                        // Partner must split at the same time or the pair is
+                        // half-linked (video cut, audio not). Failure rolls
+                        // the whole edit back in `apply`.
+                        let (rid, _) = self.split_one(link, at)?;
+                        if let Ok((t, i)) = self.timeline.find_clip_mut(right_id) {
+                            t.clips[i].linked_clip_id = Some(rid);
                         }
+                        if let Ok((t, i)) = self.timeline.find_clip_mut(rid) {
+                            t.clips[i].linked_clip_id = Some(right_id);
+                        }
+                        secondary = Some(rid);
                     }
                 }
                 Ok(EditResult {
@@ -2311,26 +2312,55 @@ impl TimelineEditor {
                             out_point: new_end,
                         });
                     }
-                    clip.out_point = clip.in_point + (new_end - old_start);
+                    // Timeline seconds, not media seconds. At 2×, one second
+                    // on the timeline is two seconds of source.
+                    let media_span = (new_end - old_start) * clip.clamped_speed();
+                    if clip.reverse {
+                        // Playback head is out_point. Shortening the tail
+                        // raises in_point and leaves out_point put.
+                        let new_in = clip.out_point - media_span;
+                        if new_in >= clip.out_point {
+                            return Err(TimelineError::InvalidRange {
+                                in_point: new_in,
+                                out_point: clip.out_point,
+                            });
+                        }
+                        clip.in_point = new_in;
+                    } else {
+                        clip.out_point = clip.in_point + media_span;
+                    }
                     let duration_delta = clip.duration() - old_dur;
                     (track_id, linked, old_end, duration_delta)
                 }
                 TrimEdge::Left => {
                     let mut new_start = new_edge_time.max(0.0);
                     let mut delta_start = new_start - old_start;
-                    if clip.in_point + delta_start < 0.0 {
-                        delta_start = -clip.in_point;
-                        new_start = old_start + delta_start;
+                    let speed = clip.clamped_speed();
+                    if clip.reverse {
+                        let new_out = clip.out_point - delta_start * speed;
+                        if new_out <= clip.in_point {
+                            return Err(TimelineError::InvalidRange {
+                                in_point: clip.in_point,
+                                out_point: new_out,
+                            });
+                        }
+                        clip.start = new_start;
+                        clip.out_point = new_out;
+                    } else {
+                        if clip.in_point + delta_start * speed < 0.0 {
+                            delta_start = -clip.in_point / speed;
+                            new_start = old_start + delta_start;
+                        }
+                        let new_in = clip.in_point + delta_start * speed;
+                        if new_in >= clip.out_point {
+                            return Err(TimelineError::InvalidRange {
+                                in_point: new_in,
+                                out_point: clip.out_point,
+                            });
+                        }
+                        clip.start = new_start;
+                        clip.in_point = new_in;
                     }
-                    let new_in = clip.in_point + delta_start;
-                    if new_in >= clip.out_point {
-                        return Err(TimelineError::InvalidRange {
-                            in_point: new_in,
-                            out_point: clip.out_point,
-                        });
-                    }
-                    clip.start = new_start;
-                    clip.in_point = new_in;
                     let settle = old_start - new_start;
                     (track_id, linked, new_start, settle)
                 }
@@ -2396,11 +2426,18 @@ impl TimelineEditor {
         };
 
         for clip_id in overlapping {
-            let Some((start, end, in_point, out_point)) = ({
+            let Some((start, end, in_point, out_point, speed, reverse)) = ({
                 match self.timeline.find_clip(clip_id) {
                     Ok((track, idx)) => {
                         let c = &track.clips[idx];
-                        Some((c.start, c.end(), c.in_point, c.out_point))
+                        Some((
+                            c.start,
+                            c.end(),
+                            c.in_point,
+                            c.out_point,
+                            c.clamped_speed(),
+                            c.reverse,
+                        ))
                     }
                     Err(_) => None,
                 }
@@ -2426,25 +2463,51 @@ impl TimelineEditor {
                 let _ = self.remove_clip_inner(mid_id, false);
             } else if start < range_start - 1e-9 && end > range_start + 1e-9 {
                 // Starts before the range and ends inside it: trim the right edge.
-                let new_out = in_point + (range_start - start);
-                if new_out > in_point {
-                    let _ = self.apply_trim_values(clip_id, in_point, new_out, false);
+                // Remaining timeline length is `range_start - start`; source
+                // length is that times speed, in playback order.
+                let media = (range_start - start) * speed;
+                if reverse {
+                    let new_in = out_point - media;
+                    if new_in < out_point {
+                        let _ = self.apply_trim_values(clip_id, new_in, out_point, false);
+                    } else {
+                        let _ = self.remove_clip_inner(clip_id, false);
+                    }
                 } else {
-                    let _ = self.remove_clip_inner(clip_id, false);
+                    let new_out = in_point + media;
+                    if new_out > in_point {
+                        let _ = self.apply_trim_values(clip_id, in_point, new_out, false);
+                    } else {
+                        let _ = self.remove_clip_inner(clip_id, false);
+                    }
                 }
             } else if start >= range_start - 1e-9 && end > range_end + 1e-9 {
                 // Starts at/inside the range and runs past its end: trim the
                 // left edge. This is also the correct home for a clip that
                 // starts exactly at `range_start`.
-                let offset = range_end - start;
-                let new_in = in_point + offset;
-                if new_in < out_point {
-                    let (track, idx) = self.timeline.find_clip_mut(clip_id)?;
-                    track.clips[idx].start = range_end;
-                    track.clips[idx].in_point = new_in;
-                    Timeline::sort_track(track);
+                let head = (range_end - start) * speed;
+                if reverse {
+                    let new_out = out_point - head;
+                    if new_out > in_point {
+                        let (track, idx) = self.timeline.find_clip_mut(clip_id)?;
+                        track.clips[idx].start = range_end;
+                        track.clips[idx].out_point = new_out;
+                        track.clips[idx].clamp_fades();
+                        Timeline::sort_track(track);
+                    } else {
+                        let _ = self.remove_clip_inner(clip_id, false);
+                    }
                 } else {
-                    let _ = self.remove_clip_inner(clip_id, false);
+                    let new_in = in_point + head;
+                    if new_in < out_point {
+                        let (track, idx) = self.timeline.find_clip_mut(clip_id)?;
+                        track.clips[idx].start = range_end;
+                        track.clips[idx].in_point = new_in;
+                        track.clips[idx].clamp_fades();
+                        Timeline::sort_track(track);
+                    } else {
+                        let _ = self.remove_clip_inner(clip_id, false);
+                    }
                 }
             }
         }
@@ -2510,11 +2573,28 @@ impl TimelineEditor {
         }
         let offset = at - left.start;
         let speed = left.clamped_speed();
-        let split_source = left.in_point + offset * speed;
+        // Forward playback walks in_point → out_point. Reverse walks the
+        // other way, so the left half keeps the head of that walk.
+        let split_source = if left.reverse {
+            left.out_point - offset * speed
+        } else {
+            left.in_point + offset * speed
+        };
+        if split_source <= left.in_point || split_source >= left.out_point {
+            return Err(TimelineError::InvalidRange {
+                in_point: split_source,
+                out_point: left.out_point,
+            });
+        }
         let left_dur = offset;
         let right_dur = (left.duration() - offset).max(0.0);
         // Left keeps fade_in; right keeps fade_out; clear the fade that no longer applies.
-        track.clips[idx].out_point = split_source;
+        if left.reverse {
+            track.clips[idx].in_point = split_source;
+            track.clips[idx].out_point = left.out_point;
+        } else {
+            track.clips[idx].out_point = split_source;
+        }
         track.clips[idx].linked_clip_id = left.linked_clip_id;
         track.clips[idx].fade_in = left.fade_in.min(left_dur);
         track.clips[idx].fade_out = 0.0;
@@ -2524,8 +2604,8 @@ impl TimelineEditor {
             media_path: left.media_path,
             source_path: left.source_path,
             start: at,
-            in_point: split_source,
-            out_point: left.out_point,
+            in_point: if left.reverse { left.in_point } else { split_source },
+            out_point: if left.reverse { split_source } else { left.out_point },
             role: left.role,
             linked_clip_id: None,
             fade_in: 0.0,
@@ -4288,6 +4368,223 @@ mod tests {
             .map(|t| t.clips.len())
             .collect();
         assert_eq!(before, after, "a failed clear must not mutate anything");
+    }
+
+    #[test]
+    fn ripple_trim_right_scales_source_by_speed() {
+        for (speed, edge, expect_out) in [(2.0, 3.0, 6.0), (0.5, 12.0, 6.0)] {
+            let mut ed = TimelineEditor::new();
+            let v1 = ed.timeline.first_track(TrackKind::Video).unwrap();
+            let first = ed
+                .apply(EditCommand::AddClip {
+                    track_id: v1,
+                    media_path: "a.mp4".into(),
+                    source_path: None,
+                    start: 0.0,
+                    in_point: 0.0,
+                    out_point: 10.0,
+                    role: MediaRole::Video,
+                    linked_clip_id: None,
+                })
+                .unwrap()
+                .primary_clip_id
+                .unwrap();
+            ed.apply(EditCommand::SetClipSpeed {
+                clip_id: first,
+                speed,
+                sync_linked: false,
+            })
+            .unwrap();
+            let follower_at = 10.0 / speed;
+            ed.apply(EditCommand::AddClip {
+                track_id: v1,
+                media_path: "b.mp4".into(),
+                source_path: None,
+                start: follower_at,
+                in_point: 0.0,
+                out_point: 4.0,
+                role: MediaRole::Video,
+                linked_clip_id: None,
+            })
+            .unwrap();
+
+            ed.apply(EditCommand::RippleTrim {
+                clip_id: first,
+                edge: TrimEdge::Right,
+                new_edge_time: edge,
+                sync_linked: false,
+            })
+            .unwrap();
+
+            let clips = &ed.timeline.tracks.iter().find(|t| t.id == v1).unwrap().clips;
+            assert!(
+                (clips[0].out_point - expect_out).abs() < 1e-6,
+                "speed {speed}: out_point {} != {expect_out}",
+                clips[0].out_point
+            );
+            assert!((clips[0].end() - edge).abs() < 1e-6);
+            assert!(
+                (clips[1].start - edge).abs() < 1e-6,
+                "speed {speed}: follower stayed at {}",
+                clips[1].start
+            );
+            assert!(ed.timeline.validate().is_empty());
+        }
+    }
+
+    #[test]
+    fn reverse_split_keeps_playback_order() {
+        let mut ed = TimelineEditor::new();
+        let v1 = ed.timeline.first_track(TrackKind::Video).unwrap();
+        let id = ed
+            .apply(EditCommand::AddClip {
+                track_id: v1,
+                media_path: "a.mp4".into(),
+                source_path: None,
+                start: 0.0,
+                in_point: 0.0,
+                out_point: 10.0,
+                role: MediaRole::Video,
+                linked_clip_id: None,
+            })
+            .unwrap()
+            .primary_clip_id
+            .unwrap();
+        ed.apply(EditCommand::SetClipReverse {
+            clip_id: id,
+            reverse: true,
+        })
+        .unwrap();
+        ed.apply(EditCommand::SplitClip {
+            clip_id: id,
+            at: 4.0,
+            sync_linked: true,
+        })
+        .unwrap();
+
+        let clips = &ed.timeline.tracks.iter().find(|t| t.id == v1).unwrap().clips;
+        assert_eq!(clips.len(), 2);
+        // First 4s of reverse playback are source 10 → 6.
+        assert!((clips[0].in_point - 6.0).abs() < 1e-6);
+        assert!((clips[0].out_point - 10.0).abs() < 1e-6);
+        assert!(clips[0].reverse);
+        assert!((clips[0].end() - 4.0).abs() < 1e-6);
+        // The rest is source 6 → 0, starting where the left half ended.
+        assert!((clips[1].start - 4.0).abs() < 1e-6);
+        assert!((clips[1].in_point - 0.0).abs() < 1e-6);
+        assert!((clips[1].out_point - 6.0).abs() < 1e-6);
+        assert!(clips[1].reverse);
+        assert!(ed.timeline.validate().is_empty());
+    }
+
+    #[test]
+    fn linked_split_rolls_back_when_partner_does_not_cover_the_cut() {
+        let mut ed = TimelineEditor::new();
+        let v1 = ed.timeline.first_track(TrackKind::Video).unwrap();
+        let a1 = ed.timeline.first_track(TrackKind::Audio).unwrap();
+        let added = ed
+            .apply(EditCommand::AddAvPair {
+                video_track_id: v1,
+                audio_track_id: a1,
+                media_path: "a.mp4".into(),
+                source_path: None,
+                start: 0.0,
+                in_point: 0.0,
+                out_point: 10.0,
+            })
+            .unwrap();
+        let video = added.primary_clip_id.unwrap();
+        let audio = added.secondary_clip_id.unwrap();
+        ed.apply(EditCommand::TrimClip {
+            clip_id: audio,
+            in_point: 0.0,
+            out_point: 3.0,
+            keep_end: false,
+            sync_linked: false,
+        })
+        .unwrap();
+
+        let before = ed.timeline.clone();
+        let err = ed.apply(EditCommand::SplitClip {
+            clip_id: video,
+            at: 6.0,
+            sync_linked: true,
+        });
+        assert!(err.is_err());
+        assert_eq!(ed.timeline.tracks.len(), before.tracks.len());
+        for (got, expect) in ed.timeline.tracks.iter().zip(before.tracks.iter()) {
+            assert_eq!(got.clips.len(), expect.clips.len());
+            for (gc, ec) in got.clips.iter().zip(expect.clips.iter()) {
+                assert_eq!(gc.id, ec.id);
+                assert!((gc.in_point - ec.in_point).abs() < 1e-9);
+                assert!((gc.out_point - ec.out_point).abs() < 1e-9);
+                assert_eq!(gc.linked_clip_id, ec.linked_clip_id);
+            }
+        }
+    }
+
+    #[test]
+    fn lift_zone_edge_trim_respects_speed() {
+        let mut ed = TimelineEditor::new();
+        let v1 = ed.timeline.first_track(TrackKind::Video).unwrap();
+        let a = ed
+            .apply(EditCommand::AddClip {
+                track_id: v1,
+                media_path: "a.mp4".into(),
+                source_path: None,
+                start: 0.0,
+                in_point: 0.0,
+                out_point: 10.0,
+                role: MediaRole::Video,
+                linked_clip_id: None,
+            })
+            .unwrap()
+            .primary_clip_id
+            .unwrap();
+        ed.apply(EditCommand::SetClipSpeed {
+            clip_id: a,
+            speed: 2.0,
+            sync_linked: false,
+        })
+        .unwrap();
+        let b = ed
+            .apply(EditCommand::AddClip {
+                track_id: v1,
+                media_path: "b.mp4".into(),
+                source_path: None,
+                start: 5.0,
+                in_point: 0.0,
+                out_point: 10.0,
+                role: MediaRole::Video,
+                linked_clip_id: None,
+            })
+            .unwrap()
+            .primary_clip_id
+            .unwrap();
+        ed.apply(EditCommand::SetClipSpeed {
+            clip_id: b,
+            speed: 2.0,
+            sync_linked: false,
+        })
+        .unwrap();
+        ed.apply(EditCommand::SetZone {
+            zone_in: Some(4.0),
+            zone_out: Some(7.0),
+        })
+        .unwrap();
+        ed.apply(EditCommand::LiftZone).unwrap();
+
+        let clips = &ed.timeline.tracks.iter().find(|t| t.id == v1).unwrap().clips;
+        let left = clips.iter().find(|c| c.id == a).unwrap();
+        let right = clips.iter().find(|c| c.id == b).unwrap();
+        // 4s of timeline at 2× is 8s of source, still starting at 0.
+        assert!((left.out_point - 8.0).abs() < 1e-6);
+        assert!((left.end() - 4.0).abs() < 1e-6);
+        // 2s of timeline trimmed off the head → source in moves by 4.
+        assert!((right.start - 7.0).abs() < 1e-6);
+        assert!((right.in_point - 4.0).abs() < 1e-6);
+        assert!((right.out_point - 10.0).abs() < 1e-6);
+        assert!(ed.timeline.validate().is_empty());
     }
 }
 
