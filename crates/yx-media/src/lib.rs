@@ -1078,11 +1078,19 @@ pub fn build_timeline_export_args(
                 seg.path.display().to_string(),
             ]);
         } else {
+            // Read the clip's full SOURCE range (out-in), not the timeline
+            // duration. The filter chain compresses/extends time with
+            // setpts=PTS/speed, so feeding the pre-compressed timeline length
+            // double-counts the speed: a 2x clip read only half its source
+            // and then ended at a quarter of its slot, letting the black
+            // base canvas show through for the rest of the clip (the
+            // "black screen in some places" export bug).
+            let src_range = (seg.out_point - seg.in_point).max(0.0);
             args.extend([
                 "-ss".into(),
                 format!("{:.6}", seg.in_point.max(0.0)),
                 "-t".into(),
-                format!("{:.6}", dur),
+                format!("{:.6}", src_range),
                 "-i".into(),
                 seg.path.display().to_string(),
             ]);
@@ -1096,11 +1104,16 @@ pub fn build_timeline_export_args(
                 "audio segment has zero duration".into(),
             ));
         }
+        // Read the clip's full SOURCE range, same as video above: the audio
+        // chain compresses time with atempo, so reading the timeline duration
+        // double-counts speed and leaves the clip's audio silent over its
+        // final stretch.
+        let src_range = (seg.out_point - seg.in_point).max(0.0);
         args.extend([
             "-ss".into(),
             format!("{:.6}", seg.in_point.max(0.0)),
             "-t".into(),
-            format!("{:.6}", dur),
+            format!("{:.6}", src_range),
             "-i".into(),
             seg.path.display().to_string(),
         ]);
@@ -1177,6 +1190,21 @@ pub fn build_timeline_export_args(
                 vchain.push(',');
                 vchain.push_str(&effects);
             }
+            // Frame-grid + gap guards (the input above now carries the full
+            // source range; setpts/atempo do the retiming).
+            // (1) `fps` resamples the clip onto the output frame grid so a
+            //     native/VFR source can never end a fraction of a frame
+            //     before its slot ends (one-frame black flashes at cuts).
+            // (2) `tpad=stop_mode=clone` holds the clip's last frame if the
+            //     source runs even slightly short of its slot (short tail,
+            //     rounding, keyframe-seek landing short) instead of exposing
+            //     the black base canvas.
+            // (3) `trim` caps the hold at the slot so a full-length source is
+            //     never padded past its own end into the next clip's time.
+            let slot = seg.duration().max(0.0);
+            vchain.push_str(&format!(
+                ",fps={fps_str},tpad=stop_mode=clone:stop_duration={slot:.6},trim=duration={slot:.6}"
+            ));
             vchain.push_str(&format!(
                 ",setpts=PTS-STARTPTS+{start:.6}/TB[v{i}]",
                 start = seg.start.max(0.0),
@@ -2187,6 +2215,122 @@ mod tests {
         // A bare integer rate (no slash) is still a valid rate.
         assert_eq!(parse_fraction("25"), Some(25.0));
         assert_eq!(parse_fraction("garbage"), None);
+    }
+
+    #[test]
+    fn timeline_export_speed_reads_full_source_range() {
+        if ensure_ffmpeg().is_err() {
+            return;
+        }
+        // Regression: a 2x clip must read its whole SOURCE range (4s) and let
+        // setpts compress it, not the pre-compressed timeline length (2s).
+        // The old double-count ended the stream early and exposed the black
+        // base canvas for the rest of the clip.
+        let req = TimelineExportRequest {
+            video: vec![ExportSegment {
+                is_image: false,
+                path: PathBuf::from("v.mp4"),
+                in_point: 1.0,
+                out_point: 5.0,
+                start: 0.0,
+                fade_in: 0.0,
+                fade_out: 0.0,
+                reverse: false,
+                speed: 2.0,
+                filters: vec![],
+            }],
+            audio: vec![],
+            output_path: PathBuf::from("speed.mp4"),
+            width: 1280,
+            height: 720,
+            fps: Some(30.0),
+            codec: ExportCodec::H264,
+            x264_preset: "ultrafast".into(),
+            crf: Some(23),
+            video_bitrate: None,
+            audio_bitrate: "192k".into(),
+            fit: ExportFit::Contain,
+            encoder: VideoEncoder::Software,
+            match_source: false,
+        };
+        let args = build_timeline_export_args(&req, &test_policy()).expect("args");
+        let joined = args.join(" ");
+        assert!(
+            joined.contains("-t 4.000000"),
+            "input -t must be the source range (out-in), not duration/speed: {joined}"
+        );
+        // Guard chain present: fps normalization, last-frame hold, slot cap
+        // (slot = 4s source / 2x speed = 2s).
+        assert!(
+            joined.contains(
+                "fps=30,tpad=stop_mode=clone:stop_duration=2.000000,trim=duration=2.000000"
+            ),
+            "fps + tpad + trim guards missing: {joined}"
+        );
+        // The retiming still compresses the 4s source into the 2s slot.
+        assert!(joined.contains("setpts=PTS/2.000000"), "{joined}");
+    }
+
+    #[test]
+    fn timeline_export_slowed_clip_reads_full_source_range() {
+        if ensure_ffmpeg().is_err() {
+            return;
+        }
+        // 0.5x: a 4s timeline slot from a 2s source range. The old code read
+        // 4s of source (double) and stretched again, overhanging into the
+        // next clip. Now: read 2s, stretch to 4s, guard-capped at 4s.
+        let req = TimelineExportRequest {
+            video: vec![ExportSegment {
+                is_image: false,
+                path: PathBuf::from("v.mp4"),
+                in_point: 0.0,
+                out_point: 2.0,
+                start: 0.0,
+                fade_in: 0.0,
+                fade_out: 0.0,
+                reverse: false,
+                speed: 0.5,
+                filters: vec![],
+            }],
+            audio: vec![ExportSegment {
+                is_image: false,
+                path: PathBuf::from("a.mp4"),
+                in_point: 0.0,
+                out_point: 2.0,
+                start: 0.0,
+                fade_in: 0.0,
+                fade_out: 0.0,
+                reverse: false,
+                speed: 0.5,
+                filters: vec![],
+            }],
+            output_path: PathBuf::from("slow.mp4"),
+            width: 1280,
+            height: 720,
+            fps: Some(24.0),
+            codec: ExportCodec::H264,
+            x264_preset: "ultrafast".into(),
+            crf: Some(23),
+            video_bitrate: None,
+            audio_bitrate: "192k".into(),
+            fit: ExportFit::Contain,
+            encoder: VideoEncoder::Software,
+            match_source: false,
+        };
+        let args = build_timeline_export_args(&req, &test_policy()).expect("args");
+        let joined = args.join(" ");
+        assert_eq!(
+            joined.matches("-t 2.000000").count(),
+            2,
+            "video and audio inputs must both read the 2s source range: {joined}"
+        );
+        assert!(joined.contains("setpts=PTS/0.500000"), "{joined}");
+        assert!(joined.contains("atempo=0.500000"), "{joined}");
+        // Guard capped at the 4s slot.
+        assert!(
+            joined.contains("tpad=stop_mode=clone:stop_duration=4.000000"),
+            "{joined}"
+        );
     }
 }
 
