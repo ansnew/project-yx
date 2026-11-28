@@ -125,9 +125,24 @@ jobs:
             - **Playback, monitors & tools**: Fixed smooth Voice Clean sliders and pitch preview in Advanced Audio, speed-aware fades and safe Reset in Advanced Video, inverted `temperature` preview, cropped `ProjectMonitor` coordinates and preload-slot guard, fast transform drag commits, screen recorder camera bubble preview & safe stop, voiceover save race, waveform abort blacklisting, and reversed-clip playback continuation.
 
             ### Downloads
-            - **Windows**: `*_x64-setup.exe` (NSIS Installer Setup)
+            - **Windows**: `*_x64-setup.exe` (NSIS Installer Setup), `Project-YX-*.msix` (Microsoft Store)
             - **macOS**: `*.dmg`
             - **Linux**: `*.AppImage`, `*.deb`
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
+
+      - name: Build & upload Microsoft Store MSIX (Windows)
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          node scripts/build-msix.js --reuse
+          $msix = Get-ChildItem -Path dist -Filter "*.msix" | Select-Object -First 1
+          if (-not $msix) {
+            throw "MSIX package not found in dist/"
+          }
+          Write-Host "Uploading $($msix.FullName) to release $env:TAG..."
+          gh release upload $env:TAG $msix.FullName --clobber
