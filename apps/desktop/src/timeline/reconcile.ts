@@ -170,6 +170,10 @@ export function reconcileTimeline(prev: Timeline | null, next: Timeline): Timeli
     const prevClipMap = new Map(prevT.clips.map((c) => [c.id, c]));
     const clips = t.clips.map((c) => reconcileClip(prevClipMap, c));
     if (
+      t.muted === prevT.muted &&
+      t.locked === prevT.locked &&
+      t.name === prevT.name &&
+      t.kind === prevT.kind &&
       (t.hidden ?? false) === prevT.hidden &&
       clips.length === prevT.clips.length &&
       clips.every((c, i) => c === prevT.clips[i])

@@ -34,7 +34,8 @@ struct AppState {
     /// Model downloads (user-initiated, resumable): keyed by model kind. Lets
     /// the Pause/Resume/Delete commands reach the in-flight worker.
     model_downloads: Arc<Mutex<HashMap<String, Arc<ModelDownload>>>>,
-    /// Export cooperative cancel — polled by the ffmpeg progress loop.
+    /// Export concurrency guard + cooperative cancel — polled by the ffmpeg progress loop.
+    export_busy: Arc<AtomicBool>,
     export_cancel: Arc<AtomicBool>,
     /// Cached result of the (expensive) hardware/policy probe. `AiSettings::probe`
     /// forks FFmpeg twice to enumerate hwaccels/encoders; hardware does not
@@ -582,6 +583,32 @@ fn place_media_on_timeline(
                     .map(|t| t.id)
                     .ok_or_else(|| "no audio track".to_string())?
             } else {
+                // Ensure the chosen audio track is also free at [actual_start, actual_start + out_point).
+                let (audio_occupied, audio_end, video_end) = {
+                    let timeline = editor.timeline();
+                    let a_track = timeline.tracks.iter().find(|t| t.id == primary_audio);
+                    let a_occ = a_track
+                        .map(|t| {
+                            t.clips.iter().any(|c| {
+                                !(c.end() <= actual_start + 1e-6
+                                    || c.start >= actual_start + out_point - 1e-6)
+                            })
+                        })
+                        .unwrap_or(false);
+                    let a_end = a_track
+                        .map(|t| t.clips.iter().map(|c| c.end()).fold(0.0, f64::max))
+                        .unwrap_or(0.0);
+                    let v_end = timeline
+                        .tracks
+                        .iter()
+                        .find(|t| t.id == video_track)
+                        .map(|t| t.clips.iter().map(|c| c.end()).fold(0.0, f64::max))
+                        .unwrap_or(0.0);
+                    (a_occ, a_end, v_end)
+                };
+                if audio_occupied {
+                    actual_start = actual_start.max(audio_end).max(video_end);
+                }
                 primary_audio
             };
             editor
@@ -1792,14 +1819,20 @@ async fn render_audio_preview(
             speed: 1.0,
             filters,
             is_image: false,
+            is_overlay: false,
         });
+        let full_chain = if chain.trim().is_empty() {
+            "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo".to_string()
+        } else {
+            format!("aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,{chain}")
+        };
         let dir = dirs_cache().with_file_name("audio-previews");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
 
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         source.hash(&mut hasher);
-        format!("{in_point:.3}|{duration:.3}|{chain}").hash(&mut hasher);
+        format!("{in_point:.3}|{duration:.3}|{full_chain}").hash(&mut hasher);
         let out = dir.join(format!("preview_{:016x}.wav", hasher.finish()));
 
         if !out.exists() {
@@ -1813,7 +1846,7 @@ async fn render_audio_preview(
                 "-i",
                 &source,
                 "-af",
-                &chain,
+                &full_chain,
                 "-ar",
                 "44100",
                 "-ac",
@@ -1939,15 +1972,18 @@ fn collect_export_segments(
     // the stacking order), start-time order within each track.
     let clips: Vec<_> = tracks
         .iter()
-        .flat_map(|track| {
+        .enumerate()
+        .flat_map(|(track_idx, track)| {
+            let is_overlay = kind == TrackKind::Video && track_idx > 0;
             let mut clips: Vec<_> = track
                 .clips
                 .iter()
                 .filter(|c| c.out_point > c.in_point)
+                .map(|c| (c, is_overlay))
                 .collect();
             clips.sort_by(|a, b| {
-                a.start
-                    .partial_cmp(&b.start)
+                a.0.start
+                    .partial_cmp(&b.0.start)
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
             clips
@@ -1955,7 +1991,7 @@ fn collect_export_segments(
         .collect();
     clips
         .into_iter()
-        .map(|c| {
+        .map(|(c, is_overlay)| {
             let mut source = c
                 .source_path
                 .as_ref()
@@ -2079,6 +2115,7 @@ fn collect_export_segments(
                 reverse: c.reverse,
                 speed: c.clamped_speed(),
                 is_image: is_image_path(&source),
+                is_overlay,
                 filters,
             }
         })
@@ -2111,6 +2148,17 @@ async fn export_media(
     duration: Option<f64>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    if state.export_busy.swap(true, Ordering::SeqCst) {
+        return Err("An export is already in progress".into());
+    }
+    struct ExportBusyGuard(Arc<AtomicBool>);
+    impl Drop for ExportBusyGuard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+    let _busy_guard = ExportBusyGuard(Arc::clone(&state.export_busy));
+
     let policy = state.policy.lock().clone();
     state.export_cancel.store(false, Ordering::Relaxed);
     let cancel = Arc::clone(&state.export_cancel);
@@ -2166,9 +2214,10 @@ async fn export_media(
             .map(ExportSegment::end)
             .chain(audio_segs.iter().map(ExportSegment::end))
             .fold(0.0_f64, f64::max);
-        let duration_secs = duration
-            .filter(|d| *d > 0.0)
-            .unwrap_or_else(|| timeline.duration().max(seg_end));
+        // Always match `build_timeline_export_args`'s exact encoded total
+        // (`seg_end`) so the progress bar never stalls on short timelines or
+        // when longer tracks are muted/hidden.
+        let duration_secs = seg_end.max(0.001);
 
         let req = TimelineExportRequest {
             video: video_segs,
@@ -2493,6 +2542,7 @@ pub fn run() {
         magic_busy: Arc::new(AtomicBool::new(false)),
         magic_cancel: Arc::new(AtomicBool::new(false)),
         model_downloads: Arc::new(Mutex::new(HashMap::new())),
+        export_busy: Arc::new(AtomicBool::new(false)),
         export_cancel: Arc::new(AtomicBool::new(false)),
         ai_settings: Mutex::new(None),
     };

@@ -68,17 +68,40 @@ export function ScreenRecorderButton({
    * land there — NOT wherever the playhead drifted by the time the user
    * presses stop (playback/scrubbing during a take moves it). */
   const startAtRef = useRef(0);
+  const startingRef = useRef(false);
 
   useEffect(() => {
     localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
   }, [prefs]);
 
+  // Attach compositing canvas to the preview host once recording UI mounts.
+  useEffect(() => {
+    if (!recording || !canvasRef.current || !previewHostRef.current) return;
+    const canvas = canvasRef.current;
+    canvas.style.width = "100%";
+    canvas.style.display = "block";
+    if (!previewHostRef.current.contains(canvas)) {
+      previewHostRef.current.innerHTML = "";
+      previewHostRef.current.appendChild(canvas);
+    }
+  }, [recording, prefs.camera]);
+
   useEffect(() => {
     return () => {
       window.clearInterval(timerRef.current);
       window.clearInterval(drawTimerRef.current);
+      if (recorderRef.current && recorderRef.current.state !== "inactive") {
+        try {
+          recorderRef.current.stop();
+        } catch {
+          /* ignore */
+        }
+      }
       streamsRef.current.forEach((s) => s.getTracks().forEach((t) => t.stop()));
       void audioCtxRef.current?.close().catch(() => undefined);
+      void getCurrentWindow()
+        .setAlwaysOnTop(false)
+        .catch(() => undefined);
     };
   }, []);
 
@@ -111,6 +134,8 @@ export function ScreenRecorderButton({
       if (!audioCtxRef.current || !destRef.current) {
         // This take has no audio graph (mixing failed at start) - a track
         // cannot join a running MediaRecorder after the fact.
+        stream.getTracks().forEach((t) => t.stop());
+        micStreamRef.current = null;
         onStatus("Audio mixing unavailable for this take - mic cannot join");
         return false;
       }
@@ -143,6 +168,16 @@ export function ScreenRecorderButton({
   }
 
   async function start() {
+    if (startingRef.current || recording || saving) return;
+    startingRef.current = true;
+    try {
+      await startInner();
+    } finally {
+      startingRef.current = false;
+    }
+  }
+
+  async function startInner() {
     setError(null);
     cancelledRef.current = false;
     let screen: MediaStream;
@@ -353,7 +388,13 @@ export function ScreenRecorderButton({
     setSaving(!cancel);
     window.clearInterval(timerRef.current);
     window.clearInterval(drawTimerRef.current);
-    recorderRef.current?.stop();
+    if (recorderRef.current && recorderRef.current.state !== "inactive") {
+      try {
+        recorderRef.current.stop();
+      } catch {
+        /* already stopped */
+      }
+    }
     streamsRef.current.forEach((s) => s.getTracks().forEach((t) => t.stop()));
     void getCurrentWindow()
       .setAlwaysOnTop(false)

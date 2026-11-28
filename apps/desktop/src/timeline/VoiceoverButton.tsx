@@ -35,15 +35,27 @@ export function VoiceoverButton({
    * land there — NOT wherever the playhead drifted by the time the user
    * presses stop (playback/scrubbing during a take moves it). */
   const startAtRef = useRef(0);
+  const startingRef = useRef(false);
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     return () => {
       window.clearInterval(timerRef.current);
+      if (recorderRef.current && recorderRef.current.state !== "inactive") {
+        try {
+          recorderRef.current.stop();
+        } catch {
+          /* ignore */
+        }
+      }
       streamRef.current?.getTracks().forEach((t) => t.stop());
+      onRecordingChange?.(false);
     };
-  }, []);
+  }, [onRecordingChange]);
 
   async function start() {
+    if (startingRef.current || recording || saving) return;
+    startingRef.current = true;
     setError(null);
     cancelledRef.current = false;
     try {
@@ -78,6 +90,8 @@ export function VoiceoverButton({
       setError("Microphone unavailable — check browser/OS permission.");
       onRecordingChange?.(false);
       onStatus(String(e));
+    } finally {
+      startingRef.current = false;
     }
   }
 
@@ -85,8 +99,15 @@ export function VoiceoverButton({
     cancelledRef.current = cancel;
     window.clearInterval(timerRef.current);
     setRecording(false);
+    if (!cancel) setSaving(true);
     onRecordingChange?.(false);
-    recorderRef.current?.stop();
+    if (recorderRef.current && recorderRef.current.state !== "inactive") {
+      try {
+        recorderRef.current.stop();
+      } catch {
+        /* already stopped */
+      }
+    }
     streamRef.current?.getTracks().forEach((t) => t.stop());
     streamRef.current = null;
   }
@@ -95,6 +116,7 @@ export function VoiceoverButton({
     const blob = new Blob(chunksRef.current, { type: "audio/webm" });
     chunksRef.current = [];
     if (cancelledRef.current || blob.size === 0) {
+      setSaving(false);
       onStatus(
         cancelledRef.current ? "Voiceover discarded" : "Voiceover was empty",
       );
@@ -110,6 +132,8 @@ export function VoiceoverButton({
     } catch (e) {
       setError(String(e));
       onStatus(String(e));
+    } finally {
+      setSaving(false);
     }
   }
 

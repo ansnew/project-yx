@@ -178,6 +178,13 @@ export function AdvancedAudioDialog({
    * element (see the effect below). */
   const [playRequest, setPlayRequest] = useState(0);
   const vcTimer = useRef(0);
+  const [vcDraft, setVcDraft] = useState<Record<string, number>>({});
+
+  function vcValue(kind: string, key: string, fallback: number): number {
+    const dk = `${kind}.${key}`;
+    if (dk in vcDraft) return vcDraft[dk];
+    return filterParam(kind, key, fallback);
+  }
 
   const AUDIO_CHAIN_KINDS = new Set([
     "volume",
@@ -260,10 +267,17 @@ export function AdvancedAudioDialog({
           !["gate", "denoise", "highpass", "equalizer", "compressor", "deesser", "normalize"].includes(x),
       ),
     );
+    setVcDraft({});
     onStatus("Voice cleanup cleared");
   }
 
-  function scheduleVoiceParam(kind: string, params: Record<string, unknown>) {
+  function scheduleVoiceParam(
+    kind: string,
+    draftKey: string,
+    draftVal: number,
+    params: Record<string, unknown>,
+  ) {
+    setVcDraft((prev) => ({ ...prev, [`${kind}.${draftKey}`]: draftVal }));
     if (!canEdit) {
       onStatus("Add this audio to the timeline to edit cleanup");
       return;
@@ -412,12 +426,14 @@ export function AdvancedAudioDialog({
   useEffect(() => {
     return () => {
       playingRef.current = false;
+      hearSeqRef.current += 1;
       stopSource();
       void ctxRef.current?.close().catch(() => undefined);
       ctxRef.current = null;
       gainNodeRef.current = null;
       window.clearTimeout(fadeTimer.current);
       window.clearTimeout(gainTimer.current);
+      window.clearTimeout(vcTimer.current);
       cancelAnimationFrame(selRaf.current);
     };
   }, []);
@@ -767,12 +783,29 @@ export function AdvancedAudioDialog({
       onStatus("Preview reset — add to timeline to clear saved effects");
       return;
     }
+    window.clearTimeout(fadeTimer.current);
+    window.clearTimeout(gainTimer.current);
+    window.clearTimeout(vcTimer.current);
+    setVcDraft({});
     onSetFades(0, 0);
     onSetVolume(1);
-    if (hasDenoise) await Promise.resolve(onRemoveEffect?.("denoise"));
-    if (hasPitch) await Promise.resolve(onRemoveEffect?.("pitch"));
-    setAppliedKinds((k) => k.filter((x) => x !== "denoise" && x !== "pitch"));
-    onStatus("Reset to defaults — fades, volume, noise remove, and voice cleared");
+    const toRemove = [
+      "denoise",
+      "pitch",
+      "gate",
+      "highpass",
+      "equalizer",
+      "compressor",
+      "deesser",
+      "normalize",
+    ];
+    for (const kind of toRemove) {
+      if (hasFilter(kind) || appliedKinds.includes(kind)) {
+        await Promise.resolve(onRemoveEffect?.(kind));
+      }
+    }
+    setAppliedKinds((k) => k.filter((x) => !toRemove.includes(x)));
+    onStatus("Reset to defaults — fades, volume, cleanup, and voice cleared");
   }
 
   return (
@@ -884,100 +917,107 @@ export function AdvancedAudioDialog({
               {hasFilter("denoise") && (
                 <label className="aad-slider">
                   <span>
-                    Noise removal <em>{filterParam("denoise", "nr", 20).toFixed(0)}</em>
+                    Noise removal <em>{vcValue("denoise", "nr", 20).toFixed(0)}</em>
                   </span>
                   <input
                     type="range"
                     min={0}
                     max={60}
                     step={1}
-                    value={filterParam("denoise", "nr", 20)}
-                    onChange={(e) =>
-                      scheduleVoiceParam("denoise", {
+                    value={vcValue("denoise", "nr", 20)}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      scheduleVoiceParam("denoise", "nr", v, {
                         nf: filterParam("denoise", "nf", -30),
-                        nr: Number(e.target.value),
-                      })
-                    }
+                        nr: v,
+                      });
+                    }}
                   />
                 </label>
               )}
               {hasFilter("gate") && (
                 <label className="aad-slider">
                   <span>
-                    Background cut (gate) <em>{filterParam("gate", "threshold", -40).toFixed(0)} dB</em>
+                    Background cut (gate) <em>{vcValue("gate", "threshold", -40).toFixed(0)} dB</em>
                   </span>
                   <input
                     type="range"
                     min={-60}
                     max={-20}
                     step={1}
-                    value={filterParam("gate", "threshold", -40)}
-                    onChange={(e) =>
-                      scheduleVoiceParam("gate", {
-                        threshold: Number(e.target.value),
+                    value={vcValue("gate", "threshold", -40)}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      scheduleVoiceParam("gate", "threshold", v, {
+                        threshold: v,
                         ratio: filterParam("gate", "ratio", 10),
                         attack: filterParam("gate", "attack", 10),
                         release: filterParam("gate", "release", 150),
-                      })
-                    }
+                      });
+                    }}
                   />
                 </label>
               )}
               {hasFilter("equalizer") && (
                 <label className="aad-slider">
                   <span>
-                    Voice clarity <em>+{filterParam("equalizer", "treble", 0).toFixed(1)} dB</em>
+                    Voice clarity <em>+{vcValue("equalizer", "treble", 0).toFixed(1)} dB</em>
                   </span>
                   <input
                     type="range"
                     min={-6}
                     max={8}
                     step={0.5}
-                    value={filterParam("equalizer", "treble", 0)}
-                    onChange={(e) =>
-                      scheduleVoiceParam("equalizer", {
+                    value={vcValue("equalizer", "treble", 0)}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      scheduleVoiceParam("equalizer", "treble", v, {
                         bass: filterParam("equalizer", "bass", 0),
                         mid: filterParam("equalizer", "mid", 0),
-                        treble: Number(e.target.value),
-                      })
-                    }
+                        treble: v,
+                      });
+                    }}
                   />
                 </label>
               )}
               {hasFilter("compressor") && (
                 <label className="aad-slider">
                   <span>
-                    Even out level <em>ratio {filterParam("compressor", "ratio", 3).toFixed(1)}:1</em>
+                    Even out level <em>ratio {vcValue("compressor", "ratio", 3).toFixed(1)}:1</em>
                   </span>
                   <input
                     type="range"
                     min={1}
                     max={8}
                     step={0.5}
-                    value={filterParam("compressor", "ratio", 3)}
-                    onChange={(e) =>
-                      scheduleVoiceParam("compressor", {
+                    value={vcValue("compressor", "ratio", 3)}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      scheduleVoiceParam("compressor", "ratio", v, {
                         threshold: filterParam("compressor", "threshold", -22),
-                        ratio: Number(e.target.value),
+                        ratio: v,
                         attack: filterParam("compressor", "attack", 15),
                         release: filterParam("compressor", "release", 200),
-                      })
-                    }
+                      });
+                    }}
                   />
                 </label>
               )}
               {hasFilter("deesser") && (
                 <label className="aad-slider">
                   <span>
-                    De-esser (harsh S) <em>{filterParam("deesser", "amount", 0.5).toFixed(2)}</em>
+                    De-esser (harsh S) <em>{vcValue("deesser", "amount", 0.5).toFixed(2)}</em>
                   </span>
                   <input
                     type="range"
                     min={0}
                     max={1}
                     step={0.05}
-                    value={filterParam("deesser", "amount", 0.5)}
-                    onChange={(e) => scheduleVoiceParam("deesser", { amount: Number(e.target.value) })}
+                    value={vcValue("deesser", "amount", 0.5)}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      scheduleVoiceParam("deesser", "amount", v, { amount: v });
+                    }}
                   />
                 </label>
               )}
@@ -1130,6 +1170,7 @@ export function AdvancedAudioDialog({
                 voiceTouchedRef.current = true;
                 setSemitones(v);
                 setVoicePreset(presetFromSemitones(v));
+                rateRef.current = pitchRatio(v);
                 if (playingRef.current) void startFromRef.current(currentClipTime());
               }}
             />

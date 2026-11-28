@@ -678,10 +678,21 @@ export function ProjectMonitor({
     !cropTool &&
     !!cropDraft &&
     cropDraft.left + cropDraft.top + cropDraft.right + cropDraft.bottom > 0.001;
-  /** Region overlays are stored relative to the VISIBLE frame: with an
-   * applied crop the element content fills the frame box, so overlays map
-   * 1:1 and the draw source is the crop sub-rect of the media. */
-  const visibleContent: ContentRect = cropApplied ? { x: 0, y: 0, w: 1, h: 1 } : content;
+  // With an applied crop, preview uses `object-view-box: inset(...)` +
+  // `object-fit: contain`, so the cropped region keeps its own aspect ratio
+  // inside the monitor frame. Compute its exact contained rect instead of
+  // assuming 1:1 fill.
+  const croppedContent: ContentRect =
+    cropApplied && cropDraft && effectiveMediaSize && effectiveMediaSize.w > 0 && effectiveMediaSize.h > 0
+      ? displayedContentRect(
+          frameSize.w,
+          frameSize.h,
+          effectiveMediaSize.w * Math.max(0.02, 1 - cropDraft.left - cropDraft.right),
+          effectiveMediaSize.h * Math.max(0.02, 1 - cropDraft.top - cropDraft.bottom),
+          "contain",
+        )
+      : content;
+  const visibleContent: ContentRect = cropApplied ? croppedContent : content;
   const srcRect = cropApplied
     ? {
       left: cropDraft?.left ?? 0,
@@ -704,8 +715,8 @@ export function ProjectMonitor({
     "contain",
   );
   const tfRect: ContentRect = manipulableLayer
-    ? (clipCropApplied(manipulableLayer.clip) ? { x: 0, y: 0, w: 1, h: 1 } : layerContent)
-    : (cropApplied ? { x: 0, y: 0, w: 1, h: 1 } : content);
+    ? (clipCropApplied(manipulableLayer.clip) ? layerContent : layerContent)
+    : visibleContent;
   const tfTransform = transformCss(
     manipulableLayer
       ? (parseClipTransform(manipulableLayer.clip) ?? DEFAULT_TRANSFORM)
@@ -773,6 +784,9 @@ export function ProjectMonitor({
   }
 
   function onVisualMetadata(el: HTMLVideoElement) {
+    // Ignore metadata events from the hidden preload video slot so preloading
+    // the next clip never overwrites the active clip's resolution.
+    if (el !== videoRef.current) return;
     if (el.videoWidth > 0) setMediaSize({ w: el.videoWidth, h: el.videoHeight });
   }
 
@@ -981,7 +995,10 @@ export function ProjectMonitor({
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
-      if (raf) cancelAnimationFrame(raf);
+      if (raf) {
+        cancelAnimationFrame(raf);
+        applyFrame();
+      }
       frame.classList.remove("transform-dragging");
       if (target.el) target.el.style.willChange = "";
       if (tfFrameRef.current) tfFrameRef.current.style.willChange = "";
@@ -1095,7 +1112,10 @@ export function ProjectMonitor({
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
-      if (raf) cancelAnimationFrame(raf);
+      if (raf) {
+        cancelAnimationFrame(raf);
+        applyFrame();
+      }
       frame.classList.remove("transform-dragging");
       if (target.el) target.el.style.willChange = "";
       setGestureBadge(null);
@@ -1494,11 +1514,10 @@ export function ProjectMonitor({
       cropDraft.left + cropDraft.top + cropDraft.right + cropDraft.bottom > 0.001;
     let src: { x: number; y: number };
     if (cropApplied && cropDraft) {
-      const fx = Math.max(0, Math.min(1, (e.clientX - frameRect.left) / Math.max(1, frameRect.width)));
-      const fy = Math.max(0, Math.min(1, (e.clientY - frameRect.top) / Math.max(1, frameRect.height)));
+      const local = clientToSource(e.clientX, e.clientY, frameRect, croppedContent);
       src = {
-        x: cropDraft.left + fx * (1 - cropDraft.left - cropDraft.right),
-        y: cropDraft.top + fy * (1 - cropDraft.top - cropDraft.bottom),
+        x: cropDraft.left + local.x * (1 - cropDraft.left - cropDraft.right),
+        y: cropDraft.top + local.y * (1 - cropDraft.top - cropDraft.bottom),
       };
     } else {
       src = clientToSource(e.clientX, e.clientY, frameRect, liveContent());

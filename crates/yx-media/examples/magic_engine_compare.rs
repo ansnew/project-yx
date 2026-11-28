@@ -62,7 +62,6 @@ fn main() -> Result<(), String> {
     }
 
     let strategy = match std::env::var("MAGIC_STRATEGY").as_deref() {
-        Ok("temporal") => yx_media::magic::MagicRestorationStrategy::Temporal,
         Ok("existing") => yx_media::magic::MagicRestorationStrategy::Existing,
         Ok("blur") => yx_media::magic::MagicRestorationStrategy::Blur,
         Ok("temporal") | Ok("temporal-textured") => {

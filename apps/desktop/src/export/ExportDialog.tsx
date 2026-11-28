@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { PerformanceTier } from "../timeline/types";
 import "./ExportDialog.css";
 
@@ -180,11 +180,13 @@ export function ExportDialog({
   const [settings, setSettings] = useState<ExportSettings>(() =>
     bestDefaults(tier, sourceInfo),
   );
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (open) {
+    if (open && !wasOpenRef.current) {
       setSettings(bestDefaults(tier, sourceInfo));
     }
+    wasOpenRef.current = open;
   }, [open, tier, sourceInfo]);
 
   useEffect(() => {
@@ -473,6 +475,7 @@ export function ExportDialog({
                     <option value="8M">8 Mbps</option>
                     <option value="10M">10 Mbps</option>
                     <option value="16M">16 Mbps</option>
+                    <option value="20M">20 Mbps</option>
                     <option value="25M">25 Mbps</option>
                     <option value="45M">45 Mbps</option>
                   </select>

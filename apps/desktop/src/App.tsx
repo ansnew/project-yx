@@ -580,6 +580,7 @@ function App() {
   // Background proxy finished → hot-swap timeline clips onto the proxy so
   // playback gets smoother without any user action.
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     void listen<{ sourcePath: string; proxyPath: string }>(
       "proxy-ready",
@@ -596,9 +597,11 @@ function App() {
         });
       },
     ).then((fn) => {
-      unlisten = fn;
+      if (disposed) fn();
+      else unlisten = fn;
     });
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, []);
@@ -1418,11 +1421,17 @@ function App() {
         return;
       }
 
-      // 2. Audio-only stretch with the element playing → element clock.
+      // 2. Audio-only stretch with the element playing → element clock
+      // (skip when a pitch filter alters playbackRate relative to clip speed,
+      // otherwise the playhead races/lags at pitchRate instead of timeline speed).
       const aUnder = audioUnderRef.current;
+      const aPitchShifted =
+        aUnder != null &&
+        Math.abs(audioPreviewRate(aUnder.clip) - clipSpeed(aUnder.clip)) >= 0.02;
       if (
         !vUnder &&
         aUnder &&
+        !aPitchShifted &&
         audio &&
         !audio.paused &&
         !audio.ended &&
@@ -2053,8 +2062,9 @@ function App() {
   async function onUndo() {
     const seq = nextSeq();
     try {
-      const next = normalizeTimeline(await invoke<Timeline>("undo"));
+      const raw = await invoke<Timeline>("undo");
       if (!isCurrent(seq)) return; // a newer edit superseded this undo
+      const next = normalizeTimeline(raw);
       recordEngine(next);
       setTimeline(next);
       setStatus("Undo");
@@ -2066,8 +2076,9 @@ function App() {
   async function onRedo() {
     const seq = nextSeq();
     try {
-      const next = normalizeTimeline(await invoke<Timeline>("redo"));
+      const raw = await invoke<Timeline>("redo");
       if (!isCurrent(seq)) return; // a newer edit superseded this redo
+      const next = normalizeTimeline(raw);
       recordEngine(next);
       setTimeline(next);
       setStatus("Redo");
@@ -2854,10 +2865,13 @@ function App() {
     // complete out of order. Latest-wins: older responses are dropped.
     const seq = nextSeq();
     try {
-      const next = normalizeTimeline(
-        await invoke<Timeline>("update_filter", { clipId, filterId, params }),
-      );
+      const raw = await invoke<Timeline>("update_filter", {
+        clipId,
+        filterId,
+        params,
+      });
       if (!isCurrent(seq)) return null; // superseded by a newer commit
+      const next = normalizeTimeline(raw);
       recordEngine(next);
       setTimeline(next);
       return next;
@@ -3989,8 +4003,19 @@ function App() {
     if (!hit) return;
     const clip = hit.clip;
     const syncLinked = Boolean(clip.linked_clip_id);
-    const absA = clip.start + Math.max(0, selStart);
-    const absB = clip.start + Math.min(clip.out_point - clip.in_point, selEnd);
+    const speed = clip.speed && clip.speed > 0 ? clip.speed : 1;
+    const srcSpan = Math.max(0, clip.out_point - clip.in_point);
+    const tlDur = srcSpan / speed;
+    const clampedStart = Math.max(0, Math.min(srcSpan, selStart));
+    const clampedEnd = Math.max(clampedStart, Math.min(srcSpan, selEnd));
+    const localA = clip.reverse
+      ? (srcSpan - clampedEnd) / speed
+      : clampedStart / speed;
+    const localB = clip.reverse
+      ? (srcSpan - clampedStart) / speed
+      : clampedEnd / speed;
+    const absA = clip.start + Math.max(0, Math.min(tlDur, localA));
+    const absB = clip.start + Math.max(0, Math.min(tlDur, localB));
     if (absB - absA < 0.05) {
       setStatus("Selection too small");
       return;
@@ -4026,7 +4051,7 @@ function App() {
         (c) =>
           c.media_path === clip.media_path &&
           Math.abs(c.start - absA) < 0.04 &&
-          Math.abs(c.start + (c.out_point - c.in_point) - absB) < 0.08,
+          Math.abs(c.start + clipTimelineDuration(c) - absB) < 0.08,
       );
     if (mid) {
       const third = await engineEdit<Timeline>(
@@ -4386,7 +4411,7 @@ function App() {
       "set_zone",
       {
         zoneIn: playheadRef.current,
-        zoneOut: timeline?.zone_out ?? null,
+        zoneOut: timelineRef.current?.zone_out ?? null,
       },
       { onError: (e) => setStatus(String(e)) },
     );
@@ -4399,7 +4424,7 @@ function App() {
     const next = await engineEdit<Timeline>(
       "set_zone",
       {
-        zoneIn: timeline?.zone_in ?? null,
+        zoneIn: timelineRef.current?.zone_in ?? null,
         zoneOut: playheadRef.current,
       },
       { onError: (e) => setStatus(String(e)) },
@@ -4437,18 +4462,24 @@ function App() {
     const ph = playheadRef.current;
     const tl = timelineRef.current;
     if (!tl) return;
-    const under =
-      clipAtPlayhead(tl, ph, "video") ?? clipAtPlayhead(tl, ph, "audio");
     const sel = selectedClip;
     const selectedUnder =
       sel &&
+      !sel.track.locked &&
+      !sel.track.hidden &&
       ph > sel.clip.start &&
       ph < sel.clip.start + clipTimelineDuration(sel.clip)
         ? sel.clip
         : null;
-    const clip = selectedUnder ?? under?.clip;
+    const unlockedUnder =
+      tl.tracks
+        .filter((t) => !t.locked && !t.hidden)
+        .flatMap((t) => t.clips)
+        .find((c) => ph > c.start && ph < c.start + clipTimelineDuration(c)) ??
+      null;
+    const clip = selectedUnder ?? unlockedUnder;
     if (!clip) {
-      setStatus("Playhead must be inside a clip");
+      setStatus("Playhead must be inside an unlocked clip");
       return;
     }
     const next = await engineEdit<Timeline>(
@@ -5060,9 +5091,18 @@ function App() {
         }
         cancelAnimationFrame(reverseRafRef.current);
         reverseRafRef.current = 0;
+        const tl = timelineRef.current;
+        const tlDur = tl ? timelineDuration(tl, 0) : 0;
+        if (end < tlDur - 0.05) {
+          // More timeline content follows — hand off cleanly to the main loop.
+          updateUnderPlayhead(end + 0.005);
+          return;
+        }
         playingRef.current = false;
         setPlaying(false);
         audio?.pause();
+        audio2Ref.current?.pause();
+        for (const el of extraAudioPoolRef.current.values()) el.pause();
         return;
       }
       commitPlayhead(nextPh, false);
@@ -5240,6 +5280,7 @@ function App() {
     }).then((next) => {
       if (!next) return;
       setTimeline(normalizeTimeline(next));
+      setSelectedClipId(null);
       setStatus("Cleared all clips from the timeline");
     });
   }
@@ -5264,7 +5305,14 @@ function App() {
       },
     ).then((next) => {
       if (!next) return;
-      setTimeline(normalizeTimeline(next));
+      const norm = normalizeTimeline(next);
+      setTimeline(norm);
+      if (
+        selectedClipId &&
+        !norm.tracks.some((t) => t.clips.some((c) => c.id === selectedClipId))
+      ) {
+        setSelectedClipId(null);
+      }
       setStatus("Cleared all clips from the track");
     });
   }
@@ -5632,12 +5680,17 @@ function App() {
       if (e.code === "Space") {
         e.preventDefault();
         h.togglePlay();
-      } else if ((e.ctrlKey || e.metaKey) && e.key === "z") {
+      } else if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === "z"
+      ) {
         e.preventDefault();
         void h.onUndo();
       } else if (
         (e.ctrlKey || e.metaKey) &&
-        (e.key === "y" || (e.shiftKey && e.key === "z"))
+        (e.key.toLowerCase() === "y" ||
+          (e.shiftKey && e.key.toLowerCase() === "z"))
       ) {
         e.preventDefault();
         void h.onRedo();

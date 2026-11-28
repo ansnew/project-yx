@@ -1,0 +1,125 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish-tauri:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            args: --bundles nsis
+          - platform: macos-latest
+            args: --bundles dmg
+          - platform: ubuntu-22.04
+            args: --bundles appimage,deb
+
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Install Linux dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libasound2-dev \
+            libssl-dev \
+            curl \
+            xz-utils
+
+      - name: Stage static FFmpeg & FFprobe (Windows)
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          $binDir = "apps/desktop/src-tauri/bin"
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          $zip = "$env:TEMP\ffmpeg-win64.zip"
+          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" -OutFile $zip
+          $extract = "$env:TEMP\ffmpeg-win64"
+          Expand-Archive -Path $zip -DestinationPath $extract -Force
+          $ffmpeg = Get-ChildItem -Path $extract -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          $ffprobe = Get-ChildItem -Path $extract -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
+          Copy-Item $ffmpeg.FullName "$binDir/ffmpeg.exe" -Force
+          Copy-Item $ffprobe.FullName "$binDir/ffprobe.exe" -Force
+          Get-ChildItem $binDir
+
+      - name: Stage static FFmpeg & FFprobe (Linux)
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          mkdir -p apps/desktop/src-tauri/bin
+          curl -fSL "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz" -o /tmp/ffmpeg-linux64.tar.xz
+          mkdir -p /tmp/ffmpeg-linux64
+          tar -xf /tmp/ffmpeg-linux64.tar.xz -C /tmp/ffmpeg-linux64
+          cp "$(find /tmp/ffmpeg-linux64 -name ffmpeg -type f | head -n1)" apps/desktop/src-tauri/bin/ffmpeg
+          cp "$(find /tmp/ffmpeg-linux64 -name ffprobe -type f | head -n1)" apps/desktop/src-tauri/bin/ffprobe
+          chmod +x apps/desktop/src-tauri/bin/ffmpeg apps/desktop/src-tauri/bin/ffprobe
+          ls -lh apps/desktop/src-tauri/bin
+
+      - name: Stage static FFmpeg & FFprobe (macOS)
+        if: matrix.platform == 'macos-latest'
+        run: |
+          mkdir -p apps/desktop/src-tauri/bin
+          curl -fSL "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip" -o /tmp/ffmpeg-mac.zip
+          curl -fSL "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffprobe.zip" -o /tmp/ffprobe-mac.zip
+          unzip -o /tmp/ffmpeg-mac.zip -d apps/desktop/src-tauri/bin
+          unzip -o /tmp/ffprobe-mac.zip -d apps/desktop/src-tauri/bin
+          chmod +x apps/desktop/src-tauri/bin/ffmpeg apps/desktop/src-tauri/bin/ffprobe
+          ls -lh apps/desktop/src-tauri/bin
+
+      - name: Sync version
+        run: node scripts/sync-version.js
+
+      - name: Install frontend dependencies
+        run: npm --prefix apps/desktop ci --no-audit --no-fund
+
+      - name: Build and upload Tauri release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/desktop
+          tagName: ${{ github.ref_name }}
+          releaseName: "Project YX ${{ github.ref_name }}"
+          releaseBody: |
+            ## Project YX ${{ github.ref_name }}
+
+            ### Bug Fixes & Improvements
+            - **Timeline editing**: Fixed track mute/lock reconciliation, ripple trim obstacle clamping, Insert/Overwrite linked A/V moves, transition add/disable/remove/split/ripple handling, `RemoveGaps` spanning clips, locked-track `RippleDelete`, undo/redo stack preservation on rejected edits, `Ctrl+Shift+Z` redo, slip/zone/zoom/FPS fixes.
+            - **Rendering & video timing**: Fixed multi-clip base vs overlay framing (`Cover`/`match_source`), transform pan `pad` crash, missing audio `areverse`, audio clip `atrim`, `setpts=PTS-STARTPTS` on video, `transition` dissolve ordering after speed/reverse, `blurregion` source duration, `chromakey` `0x`-prefix crash, `drawtext` apostrophe escaping, GIF `-ignore_loop 0` & image speed handling, exact export progress duration, and `ExportDialog` settings persistence.
+            - **Playback, monitors & tools**: Fixed smooth Voice Clean sliders and pitch preview in Advanced Audio, speed-aware fades and safe Reset in Advanced Video, inverted `temperature` preview, cropped `ProjectMonitor` coordinates and preload-slot guard, fast transform drag commits, screen recorder camera bubble preview & safe stop, voiceover save race, waveform abort blacklisting, and reversed-clip playback continuation.
+
+            ### Downloads
+            - **Windows**: `*_x64-setup.exe` (NSIS Installer Setup)
+            - **macOS**: `*.dmg`
+            - **Linux**: `*.AppImage`, `*.deb`
+          releaseDraft: false
+          prerelease: false
+          args: ${{ matrix.args }}

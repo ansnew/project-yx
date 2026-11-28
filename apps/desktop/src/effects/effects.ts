@@ -489,10 +489,12 @@ export function previewVideoStyle(
       case "temperature": {
         const k = n(p, "kelvin", 6500);
         const delta = k - 6500;
-        if (delta > 200) {
-          parts.push(`sepia(${Math.min(0.35, delta / 20000).toFixed(3)}) saturate(1.08)`);
-        } else if (delta < -200) {
-          parts.push(`hue-rotate(${(delta / 1200).toFixed(2)}deg) saturate(1.05)`);
+        // Lower Kelvin = warmer (amber/sepia), higher Kelvin = cooler (blue shift),
+        // matching FFmpeg `colortemperature` and the inspector hint.
+        if (delta < -200) {
+          parts.push(`sepia(${Math.min(0.45, Math.abs(delta) / 10000).toFixed(3)}) saturate(1.08)`);
+        } else if (delta > 200) {
+          parts.push(`hue-rotate(${Math.max(-28, -delta / 1200).toFixed(2)}deg) saturate(1.05)`);
         }
         break;
       }

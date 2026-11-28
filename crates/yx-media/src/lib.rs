@@ -133,6 +133,10 @@ pub struct ExportSegment {
     /// Still image (png/jpg/webp/bmp/gif): decoded with `-loop 1 -t dur`.
     #[serde(default)]
     pub is_image: bool,
+    /// True when this clip sits on an overlay video track (V2+), so it keeps
+    /// transparent margins instead of opaque base framing.
+    #[serde(default)]
+    pub is_overlay: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,11 +194,12 @@ fn resolve_fontfile() -> Option<String> {
         .map(|c| c.replace('\\', "/").replace(':', "\\:"))
 }
 
-/// Escape a drawtext text payload for a filtergraph string.
+/// Escape a drawtext text payload for a filtergraph string enclosed in `'...'`.
 fn escape_drawtext(text: &str) -> String {
-    text.replace('\\', "\\\\")
+    text.replace('\r', "")
+        .replace('\\', "\\\\")
         .replace(':', "\\:")
-        .replace('\'', "\\\'")
+        .replace('\'', "'\\''")
         .replace('%', "\\%")
 }
 
@@ -213,6 +218,7 @@ fn ffmpeg_color(v: &str, default: &str) -> String {
 
 pub fn build_video_effect_chain(seg: &ExportSegment, frame_w: u32, frame_h: u32) -> String {
     let mut parts: Vec<String> = Vec::new();
+    let mut transition_dissolve: Option<f64> = None;
     let fw = frame_w.max(2) as f64;
     let fh = frame_h.max(2) as f64;
 
@@ -387,17 +393,21 @@ pub fn build_video_effect_chain(seg: &ExportSegment, frame_w: u32, frame_h: u32)
                     .to_string();
                 let dur = num(p, "duration", 0.5).clamp(0.1, 5.0);
                 if t_kind == "dissolve" {
-                    // Alpha fade-in over the overlap; the overlay chain blends
-                    // this clip over the previous one = cross dissolve.
-                    parts.push(format!("format=yuva420p,fade=t=in:st=0:d={dur:.3}:alpha=1"));
+                    // Defer until after setpts/reverse so speed & reverse don't
+                    // distort or flip the cross-dissolve alpha fade-in.
+                    transition_dissolve = Some(dur);
                 }
             }
             "chromakey" => {
                 let color = p
                     .get("color")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("0x00FF00");
-                let hex = color.trim_start_matches('#');
+                    .unwrap_or("00FF00");
+                let hex = color
+                    .trim()
+                    .trim_start_matches('#')
+                    .trim_start_matches("0x")
+                    .trim_start_matches("0X");
                 let similarity = num(p, "similarity", 0.3).clamp(0.01, 1.0);
                 let blend = num(p, "blend", 0.1).clamp(0.0, 1.0);
                 parts.push(format!(
@@ -440,11 +450,14 @@ pub fn build_video_effect_chain(seg: &ExportSegment, frame_w: u32, frame_h: u32)
                 }
             }
             "blurregion" => {
+                // blurregion runs BEFORE setpts=PTS/speed, so the stream is in
+                // source time (out_point - in_point), not timeline duration.
+                let src_dur = (seg.out_point - seg.in_point).max(seg.duration()).max(0.1);
                 if let Some(frag) = region::build_region_blur_fragment(
                     p,
                     frame_w.max(2) & !1,
                     frame_h.max(2) & !1,
-                    seg.duration(),
+                    src_dur,
                 ) {
                     parts.push(frag);
                 }
@@ -476,24 +489,25 @@ pub fn build_video_effect_chain(seg: &ExportSegment, frame_w: u32, frame_h: u32)
                     || (scale - 1.0).abs() > 1e-4
                     || rotation.abs() > 1e-3
                 {
-                    let ox = (fw * x * 0.5) as i32;
-                    let oy = (fh * y * 0.5) as i32;
+                    let ox = (fw * x * 0.5).round() as i32;
+                    let oy = (fh * y * 0.5).round() as i32;
+                    let ax = ox.abs();
+                    let ay = oy.abs();
                     if !rgba {
                         parts.push("format=rgba".into());
                     }
-                    // Zoom (or rotation) can push the frame past the canvas,
-                    // and pad errors out on oversized input ("Padded
-                    // dimensions cannot be smaller than input dimensions").
-                    // Clamp back to the canvas first; the pan offset rides on
-                    // this crop when there is overflow and on the pad when
-                    // the frame is smaller (zoom-out).
+                    // Pad onto an expanded transparent canvas that is guaranteed
+                    // to fit both the input and the pan offset (never violating
+                    // FFmpeg pad's `x >= 0 && x + iw <= ow` invariant), then
+                    // center-crop the exact target viewport.
                     parts.push(format!(
-                        "crop=w='min(iw,{fw})':h='min(ih,{fh})':x='max(0,min((iw-ow)/2-{ox},iw-ow))':y='max(0,min((ih-oh)/2-{oy},ih-oh))'"
+                        "pad=w='max(iw,{fw})+{pad_x}':h='max(ih,{fh})+{pad_y}':x='(ow-iw)/2+{ox}':y='(oh-ih)/2+{oy}':color=0x00000000",
+                        pad_x = 2 * ax,
+                        pad_y = 2 * ay,
                     ));
                     parts.push(format!(
-                        "pad={fw}:{fh}:(ow-iw)/2+{ox}:(oh-ih)/2+{oy}:color=0x00000000"
+                        "crop={fw}:{fh}:(iw-{fw})/2:(ih-{fh})/2"
                     ));
-                    parts.push(format!("crop={fw}:{fh}"));
                 }
                 if opacity < 0.999 {
                     if !rgba {
@@ -552,13 +566,20 @@ pub fn build_video_effect_chain(seg: &ExportSegment, frame_w: u32, frame_h: u32)
         parts.push("reverse".into());
     }
 
-    let fi = seg.fade_in.max(0.0);
-    let fo = seg.fade_out.max(0.0);
     let dur = seg.duration();
+    if let Some(t_dur) = transition_dissolve {
+        let clamped_t = t_dur.min(dur).max(0.05);
+        parts.push(format!(
+            "format=yuva420p,fade=t=in:st=0:d={clamped_t:.3}:alpha=1"
+        ));
+    }
+
+    let fi = seg.fade_in.clamp(0.0, dur);
+    let fo = seg.fade_out.clamp(0.0, dur);
     if fi > 1e-4 {
         parts.push(format!("fade=t=in:st=0:d={fi:.6}"));
     }
-    if fo > 1e-4 && dur > fo {
+    if fo > 1e-4 {
         let st = (dur - fo).max(0.0);
         parts.push(format!("fade=t=out:st={st:.6}:d={fo:.6}"));
     }
@@ -683,13 +704,16 @@ pub fn build_audio_effect_chain(seg: &ExportSegment) -> String {
             parts.push(format!("atempo={tempo:.6}"));
         }
     }
-    let fi = seg.fade_in.max(0.0);
-    let fo = seg.fade_out.max(0.0);
+    if seg.reverse {
+        parts.push("areverse".into());
+    }
     let dur = seg.duration();
+    let fi = seg.fade_in.clamp(0.0, dur);
+    let fo = seg.fade_out.clamp(0.0, dur);
     if fi > 1e-4 {
         parts.push(format!("afade=t=in:st=0:d={fi:.6}"));
     }
-    if fo > 1e-4 && dur > fo {
+    if fo > 1e-4 {
         let st = (dur - fo).max(0.0);
         parts.push(format!("afade=t=out:st={st:.6}:d={fo:.6}"));
     }
@@ -745,8 +769,19 @@ impl ExportRequest {
     }
 }
 
+/// True when the file is an animated GIF (decoded with `-ignore_loop 0`).
+pub fn is_gif_path(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("gif")
+    )
+}
+
 /// True when the file is a still/animated image handled via `<img>` preview
-/// and `-loop 1` image inputs at export time.
+/// and looping image inputs at export time.
 pub fn is_image_path(path: &Path) -> bool {
     matches!(
         path.extension()
@@ -835,6 +870,11 @@ pub fn probe_media(path: &Path) -> Result<MediaInfo, MediaError> {
             Some("audio") => {
                 info.has_audio = true;
                 info.audio_codec = stream.codec_name;
+                if info.duration <= 0.0 {
+                    if let Some(d) = stream.duration.as_ref().and_then(|d| d.parse().ok()) {
+                        info.duration = d;
+                    }
+                }
             }
             _ => {}
         }
@@ -1068,15 +1108,29 @@ pub fn build_timeline_export_args(
             ));
         }
         if seg.is_image {
-            // Still images (and looping GIFs) need an image input, not a seek.
-            args.extend([
-                "-loop".into(),
-                "1".into(),
-                "-t".into(),
-                format!("{:.6}", dur),
-                "-i".into(),
-                seg.path.display().to_string(),
-            ]);
+            // Still images need `-loop 1`; animated GIFs use `-ignore_loop 0`
+            // (the `gif` demuxer rejects `-loop 1`). Pass `src_range` so
+            // `setpts=PTS/speed` does not double-count speed.
+            let src_range = (seg.out_point - seg.in_point).max(dur).max(0.0);
+            if is_gif_path(&seg.path) {
+                args.extend([
+                    "-ignore_loop".into(),
+                    "0".into(),
+                    "-t".into(),
+                    format!("{:.6}", src_range),
+                    "-i".into(),
+                    seg.path.display().to_string(),
+                ]);
+            } else {
+                args.extend([
+                    "-loop".into(),
+                    "1".into(),
+                    "-t".into(),
+                    format!("{:.6}", src_range),
+                    "-i".into(),
+                    seg.path.display().to_string(),
+                ]);
+            }
         } else {
             // Read the clip's full SOURCE range (out-in), not the timeline
             // duration. The filter chain compresses/extends time with
@@ -1126,7 +1180,7 @@ pub fn build_timeline_export_args(
         req.width,
         req.height,
         req.fit,
-        req.fps,
+        None,
         false,
     );
     let scale_overlay = video_scale_chain(
@@ -1134,7 +1188,7 @@ pub fn build_timeline_export_args(
         req.width,
         req.height,
         req.fit,
-        req.fps,
+        None,
         true,
     );
     let w = req.width.max(2) & !1;
@@ -1182,10 +1236,14 @@ pub fn build_timeline_export_args(
                 format!("vbg{i}")
             };
             let effects = build_video_effect_chain(seg, w, h);
-            // First video segment = bottom layer; the rest composite on top
-            // with alpha so PiP overlays work.
-            let scale = if i == 0 { &scale_base } else { &scale_overlay };
-            let mut vchain = format!("[{i}:v]{scale}");
+            // Base track (V1) clips use `scale_base` (honoring fit/match_source);
+            // overlay tracks (V2+) use `scale_overlay` (transparent margins for PiP).
+            let scale = if seg.is_overlay {
+                &scale_overlay
+            } else {
+                &scale_base
+            };
+            let mut vchain = format!("[{i}:v]setpts=PTS-STARTPTS,{scale}");
             if !effects.is_empty() {
                 vchain.push(',');
                 vchain.push_str(&effects);
@@ -1230,6 +1288,7 @@ pub fn build_timeline_export_args(
         for (i, seg) in req.audio.iter().enumerate() {
             let idx = v_count + i;
             let delay_ms = (seg.start.max(0.0) * 1000.0).round().max(0.0) as u64;
+            let slot = seg.duration().max(0.0);
             let effects = build_audio_effect_chain(seg);
             let mut achain = format!(
                 "[{idx}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,asetpts=PTS-STARTPTS"
@@ -1239,7 +1298,7 @@ pub fn build_timeline_export_args(
                 achain.push_str(&effects);
             }
             achain.push_str(&format!(
-                ",adelay={delay_ms}|{delay_ms},apad=whole_dur={total:.6}[a{i}];"
+                ",atrim=duration={slot:.6},asetpts=PTS-STARTPTS,adelay={delay_ms}|{delay_ms},apad=whole_dur={total:.6}[a{i}];"
             ));
             fc.push_str(&achain);
         }
@@ -1343,11 +1402,12 @@ where
         Ok(()) => Ok(()),
         Err(MediaError::Cancelled) => Err(MediaError::Cancelled),
         Err(err) => {
-            let can_retry = matches!(
-                req.encoder,
-                VideoEncoder::Auto | VideoEncoder::Nvenc | VideoEncoder::Qsv | VideoEncoder::Amf
-            );
-            if !can_retry {
+            let used_hw = match req.encoder {
+                VideoEncoder::Software => false,
+                VideoEncoder::Nvenc | VideoEncoder::Qsv | VideoEncoder::Amf => true,
+                VideoEncoder::Auto => policy.prefer_hw_encode,
+            };
+            if !used_hw {
                 return Err(err);
             }
             let mut soft_req = req.clone();
@@ -1377,11 +1437,12 @@ where
         Ok(()) => Ok(()),
         Err(MediaError::Cancelled) => Err(MediaError::Cancelled),
         Err(err) => {
-            let can_retry = matches!(
-                req.encoder,
-                VideoEncoder::Auto | VideoEncoder::Nvenc | VideoEncoder::Qsv | VideoEncoder::Amf
-            );
-            if !can_retry {
+            let used_hw = match req.encoder {
+                VideoEncoder::Software => false,
+                VideoEncoder::Nvenc | VideoEncoder::Qsv | VideoEncoder::Amf => true,
+                VideoEncoder::Auto => policy.prefer_hw_encode,
+            };
+            if !used_hw {
                 return Err(err);
             }
             let mut soft_req = req.clone();
@@ -1551,8 +1612,6 @@ where
                             }
                         }
                     }
-                } else if line.starts_with("progress=end") {
-                    on_progress(1.0);
                 }
             }
             Ok(Err(msg)) => {
@@ -1783,6 +1842,7 @@ mod tests {
             video: vec![
                 ExportSegment {
                     is_image: false,
+                    is_overlay: false,
                     path: PathBuf::from("a.mp4"),
                     in_point: 0.0,
                     out_point: 2.5,
@@ -1795,6 +1855,7 @@ mod tests {
                 },
                 ExportSegment {
                     is_image: false,
+                    is_overlay: false,
                     path: PathBuf::from("a.mp4"),
                     in_point: 5.0,
                     out_point: 8.0,
@@ -1809,6 +1870,7 @@ mod tests {
             audio: vec![
                 ExportSegment {
                     is_image: false,
+                    is_overlay: false,
                     path: PathBuf::from("a.mp4"),
                     in_point: 0.0,
                     out_point: 2.5,
@@ -1821,6 +1883,7 @@ mod tests {
                 },
                 ExportSegment {
                     is_image: false,
+                    is_overlay: false,
                     path: PathBuf::from("a.mp4"),
                     in_point: 5.0,
                     out_point: 8.0,
@@ -1870,6 +1933,7 @@ mod tests {
         let req = TimelineExportRequest {
             video: vec![ExportSegment {
                 is_image: false,
+                    is_overlay: false,
                 path: PathBuf::from("definitely-missing.mp4"),
                 in_point: 0.0,
                 out_point: 3.0,
@@ -1908,6 +1972,7 @@ mod tests {
         let req = TimelineExportRequest {
             video: vec![ExportSegment {
                 is_image: false,
+                    is_overlay: false,
                 path: PathBuf::from("v.mp4"),
                 in_point: 0.0,
                 out_point: 5.0,
@@ -1920,6 +1985,7 @@ mod tests {
             }],
             audio: vec![ExportSegment {
                 is_image: false,
+                    is_overlay: false,
                 path: PathBuf::from("a.mp4"),
                 in_point: 0.0,
                 out_point: 3.0,
@@ -1961,6 +2027,7 @@ mod tests {
         let req = TimelineExportRequest {
             video: vec![ExportSegment {
                 is_image: false,
+                    is_overlay: false,
                 path: PathBuf::from("v.mp4"),
                 in_point: 0.0,
                 out_point: 5.0,
@@ -1973,6 +2040,7 @@ mod tests {
             }],
             audio: vec![ExportSegment {
                 is_image: false,
+                    is_overlay: false,
                 path: PathBuf::from("a.mp4"),
                 in_point: 0.0,
                 out_point: 5.0,
@@ -2008,6 +2076,7 @@ mod tests {
     fn effect_chain_includes_eq_blur_crop_key() {
         let seg = ExportSegment {
             is_image: false,
+                    is_overlay: false,
             path: PathBuf::from("v.mp4"),
             in_point: 0.0,
             out_point: 4.0,
@@ -2052,6 +2121,7 @@ mod tests {
         // oversized input, so a clamp crop must come first.
         let seg = ExportSegment {
             is_image: false,
+                    is_overlay: false,
             path: PathBuf::from("v.mp4"),
             in_point: 0.0,
             out_point: 4.0,
@@ -2067,17 +2137,100 @@ mod tests {
             }],
         };
         let chain = build_video_effect_chain(&seg, 1920, 1080);
-        let clamp = chain
-            .find("crop=w='min(iw,1920)'")
-            .expect("clamp crop before pad");
-        let pad = chain.find("pad=1920:1080").expect("pad");
-        assert!(clamp < pad, "clamp crop must precede pad: {chain}");
+        // Expanded transparent pad (`max(iw,fw)+2*|ox|`) must precede the
+        // viewport center crop so neither zoom-in nor pan ever violates
+        // FFmpeg pad's bounds invariant.
+        let pad = chain
+            .find("pad=w='max(iw,1920)+")
+            .expect("expanded pad for zoom+pan");
+        let crop = chain
+            .find("crop=1920:1080:(iw-1920)/2:(ih-1080)/2")
+            .expect("center crop after pad");
+        assert!(pad < crop, "expanded pad must precede center crop: {chain}");
+    }
+
+    #[test]
+    fn audio_effect_chain_includes_areverse() {
+        let seg = ExportSegment {
+            is_image: false,
+            is_overlay: false,
+            path: PathBuf::from("a.mp4"),
+            in_point: 0.0,
+            out_point: 3.0,
+            start: 0.0,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            reverse: true,
+            speed: 1.0,
+            filters: vec![],
+        };
+        let chain = build_audio_effect_chain(&seg);
+        assert!(chain.contains("areverse"), "{chain}");
+    }
+
+    #[test]
+    fn chromakey_strips_0x_prefix_and_drawtext_escapes_apostrophe() {
+        let seg = ExportSegment {
+            is_image: false,
+            is_overlay: false,
+            path: PathBuf::from("v.mp4"),
+            in_point: 0.0,
+            out_point: 4.0,
+            start: 0.0,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            reverse: false,
+            speed: 1.0,
+            filters: vec![
+                ExportFilter {
+                    kind: "chromakey".into(),
+                    enabled: true,
+                    params: serde_json::json!({"color": "0x00FF00", "spill": 0.5}),
+                },
+                ExportFilter {
+                    kind: "text".into(),
+                    enabled: true,
+                    params: serde_json::json!({"text": "Don't stop"}),
+                },
+            ],
+        };
+        let chain = build_video_effect_chain(&seg, 1280, 720);
+        assert!(chain.contains("chromakey=0x00FF00:"), "{chain}");
+        assert!(!chain.contains("0x0x"), "{chain}");
+        assert!(chain.contains("despill=type=green"), "{chain}");
+        assert!(chain.contains("Don'\\''t stop"), "{chain}");
+    }
+
+    #[test]
+    fn transition_dissolve_runs_after_speed_and_reverse() {
+        let seg = ExportSegment {
+            is_image: false,
+            is_overlay: false,
+            path: PathBuf::from("v.mp4"),
+            in_point: 0.0,
+            out_point: 4.0,
+            start: 0.0,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            reverse: true,
+            speed: 2.0,
+            filters: vec![ExportFilter {
+                kind: "transition".into(),
+                enabled: true,
+                params: serde_json::json!({"kind": "dissolve", "duration": 0.5}),
+            }],
+        };
+        let chain = build_video_effect_chain(&seg, 1280, 720);
+        let rev = chain.find("reverse").expect("reverse");
+        let dissolve = chain.find("fade=t=in:st=0:d=0.500:alpha=1").expect("dissolve");
+        assert!(rev < dissolve, "dissolve must run after reverse: {chain}");
     }
 
     #[test]
     fn video_effect_chain_includes_reverse() {
         let seg = ExportSegment {
             is_image: false,
+                    is_overlay: false,
             path: PathBuf::from("v.mp4"),
             in_point: 1.0,
             out_point: 3.0,
@@ -2096,6 +2249,7 @@ mod tests {
     fn video_effect_chain_includes_setpts_for_speed() {
         let seg = ExportSegment {
             is_image: false,
+                    is_overlay: false,
             path: PathBuf::from("v.mp4"),
             in_point: 0.0,
             out_point: 4.0,
@@ -2115,6 +2269,7 @@ mod tests {
     fn video_effect_chain_speed_then_reverse() {
         let seg = ExportSegment {
             is_image: false,
+                    is_overlay: false,
             path: PathBuf::from("v.mp4"),
             in_point: 0.0,
             out_point: 2.0,
@@ -2135,6 +2290,7 @@ mod tests {
     fn audio_effect_chain_includes_denoise_and_pitch() {
         let seg = ExportSegment {
             is_image: false,
+                    is_overlay: false,
             path: PathBuf::from("a.wav"),
             in_point: 0.0,
             out_point: 2.0,
@@ -2167,6 +2323,7 @@ mod tests {
     fn denoise_nf_clamped_to_ffmpeg_max() {
         let seg = ExportSegment {
             is_image: false,
+                    is_overlay: false,
             path: PathBuf::from("a.wav"),
             in_point: 0.0,
             out_point: 1.0,
@@ -2229,6 +2386,7 @@ mod tests {
         let req = TimelineExportRequest {
             video: vec![ExportSegment {
                 is_image: false,
+                    is_overlay: false,
                 path: PathBuf::from("v.mp4"),
                 in_point: 1.0,
                 out_point: 5.0,
@@ -2282,6 +2440,7 @@ mod tests {
         let req = TimelineExportRequest {
             video: vec![ExportSegment {
                 is_image: false,
+                    is_overlay: false,
                 path: PathBuf::from("v.mp4"),
                 in_point: 0.0,
                 out_point: 2.0,
@@ -2294,6 +2453,7 @@ mod tests {
             }],
             audio: vec![ExportSegment {
                 is_image: false,
+                    is_overlay: false,
                 path: PathBuf::from("a.mp4"),
                 in_point: 0.0,
                 out_point: 2.0,

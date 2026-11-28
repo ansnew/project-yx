@@ -755,10 +755,15 @@ function Slider({
   // never leave the control showing a value the clip does not have.
   const [echo, setEcho] = useState<number | null>(null);
   const echoAtRef = useRef(0);
+  const prevValueRef = useRef(value);
   useEffect(() => {
+    const valueChanged = Math.abs(value - prevValueRef.current) > 1e-9;
+    prevValueRef.current = value;
     if (echo === null) return;
-    if (Math.abs(value - echo) < 1e-9) {
-      setEcho(null); // saved params caught up
+    // Clear echo as soon as the backend catches up OR an external change
+    // (Reset to Default, Undo/Redo, backend clamp) updates `value`.
+    if (Math.abs(value - echo) < 1e-9 || valueChanged) {
+      setEcho(null);
       echoAtRef.current = 0;
     }
   }, [value, echo]);

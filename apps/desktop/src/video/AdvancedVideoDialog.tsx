@@ -25,9 +25,6 @@ const VIDEO_KINDS = [
   "contrast",
   "saturation",
   "blur",
-  "transform",
-  "crop",
-  "chromakey",
 ] as const;
 
 export type AdvancedVideoTarget = {
@@ -207,7 +204,8 @@ export function AdvancedVideoDialog({
     (tLocal: number) => {
       const video = videoRef.current;
       if (!video) return;
-      const fade = clipLocalGain(tLocal, dur, fadeIn, fadeOut);
+      const spd = speedRef.current > 0 ? speedRef.current : 1;
+      const fade = clipLocalGain(tLocal / spd, dur / spd, fadeIn, fadeOut);
       const style = previewVideoStyle(previewFilters, fade);
       video.style.filter = style.filter;
       video.style.transform = style.transform;
@@ -468,6 +466,9 @@ export function AdvancedVideoDialog({
   }
 
   async function resetDefaults() {
+    window.clearTimeout(fadeTimer.current);
+    window.clearTimeout(filterTimer.current);
+    window.clearTimeout(speedTimer.current);
     setFadeIn(0);
     setFadeOut(0);
     setExposure(0);

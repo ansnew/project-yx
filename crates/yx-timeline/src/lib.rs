@@ -784,8 +784,7 @@ impl TimelineEditor {
     }
 
     pub fn apply(&mut self, cmd: EditCommand) -> Result<EditResult, TimelineError> {
-        self.push_undo();
-        self.redo.clear();
+        let prev = self.timeline.clone();
         // Invariant gate: an edit that leaves the model inconsistent is rolled
         // back and reported instead of being applied. Duration-changing
         // operations (a slow-down, an extending trim, a clip dropped on top of
@@ -798,12 +797,16 @@ impl TimelineEditor {
                 issues if issues.is_empty() => Ok(res),
                 issues => Err(TimelineError::InvalidResult(issues)),
             });
-        if result.is_err() {
-            // Roll back the optimistic undo push — a rejected edit must be a
-            // complete no-op, including the undo history.
-            if let Some(prev) = self.undo.pop_back() {
-                self.timeline = prev;
+        if result.is_ok() {
+            self.undo.push_back(prev);
+            while self.undo.len() > self.max_history {
+                self.undo.pop_front();
             }
+            self.redo.clear();
+        } else {
+            // Roll back completely — a rejected edit must be a total no-op,
+            // preserving both the undo and redo stacks.
+            self.timeline = prev;
         }
         result
     }
@@ -900,13 +903,15 @@ impl TimelineEditor {
                 if remove_linked {
                     if let Some(link) = linked {
                         if let Ok((ltrack, lidx)) = self.timeline.find_clip(link) {
-                            let (ltid, lstart, ldur) = (
-                                ltrack.id,
-                                ltrack.clips[lidx].start,
-                                ltrack.clips[lidx].duration(),
-                            );
-                            let _ = self.remove_clip_inner(link, false);
-                            let _ = self.shift_clips_after(ltid, lstart, -ldur);
+                            if !ltrack.locked {
+                                let (ltid, lstart, ldur) = (
+                                    ltrack.id,
+                                    ltrack.clips[lidx].start,
+                                    ltrack.clips[lidx].duration(),
+                                );
+                                self.remove_clip_inner(link, false)?;
+                                self.shift_clips_after(ltid, lstart, -ldur)?;
+                            }
                         }
                     }
                 }
@@ -922,37 +927,56 @@ impl TimelineEditor {
                 keep_end,
                 sync_linked,
             } => {
-                if out_point <= in_point {
+                if !in_point.is_finite()
+                    || !out_point.is_finite()
+                    || in_point < 0.0
+                    || out_point <= in_point
+                {
                     return Err(TimelineError::InvalidRange {
                         in_point,
                         out_point,
                     });
                 }
-                let linked = {
+                let (track_id, linked, final_in, final_out) = {
                     let (track, idx) = self.timeline.find_clip_mut(clip_id)?;
                     if track.locked {
                         return Err(TimelineError::TrackLocked);
                     }
+                    let tid = track.id;
                     let clip = &mut track.clips[idx];
-                    let old_in = clip.in_point;
-                    let old_out = clip.out_point;
-                    let old_dur = clip.duration();
+                    let old_end = clip.end();
+                    let speed = clip.clamped_speed();
                     clip.in_point = in_point;
                     clip.out_point = out_point;
                     if keep_end {
                         // Left trim: push start forward so the right edge stays fixed.
+                        // If start would go negative, clamp start to 0 and adjust the
+                        // head point so the right edge does not drift right.
                         let new_dur = clip.duration();
-                        clip.start = (clip.start + (old_dur - new_dur)).max(0.0);
-                    } else {
-                        // Right trim or free trim: keep start; duration follows out-in.
-                        let _ = (old_in, old_out);
+                        let desired_start = old_end - new_dur;
+                        if desired_start < 0.0 {
+                            clip.start = 0.0;
+                            let max_span = old_end * speed;
+                            if clip.reverse {
+                                clip.out_point = (clip.in_point + max_span).min(out_point);
+                            } else {
+                                clip.in_point = (clip.out_point - max_span).max(0.0);
+                            }
+                        } else {
+                            clip.start = desired_start;
+                        }
                     }
                     clip.clamp_fades();
-                    clip.linked_clip_id
+                    (tid, clip.linked_clip_id, clip.in_point, clip.out_point)
                 };
+                self.clamp_transitions_on_track(track_id);
                 if sync_linked {
                     if let Some(link) = linked {
-                        self.apply_trim_values(link, in_point, out_point, keep_end)?;
+                        self.apply_trim_values(link, final_in, final_out, keep_end)?;
+                        if let Ok((ptrack, _)) = self.timeline.find_clip(link) {
+                            let ptid = ptrack.id;
+                            self.clamp_transitions_on_track(ptid);
+                        }
                     }
                 }
                 Ok(EditResult {
@@ -970,23 +994,30 @@ impl TimelineEditor {
                     let (track, idx) = self.timeline.find_clip(clip_id)?;
                     (track.id, track.clips[idx].linked_clip_id)
                 };
+                let mode = self.timeline.edit_mode;
                 let (dest_track_id, _linked, placed) =
                     self.move_clip_one(clip_id, new_start, target_track_id)?;
                 if sync_linked {
                     if let Some(link) = linked {
-                        if dest_track_id != src_track_id {
-                            // Cross-track: keep the A/V pair lockstep by moving
-                            // the partner to the index-mapped track of its kind.
-                            match self.mapped_partner_track(dest_track_id, link) {
+                        let partner_dest = if dest_track_id != src_track_id {
+                            self.mapped_partner_track(dest_track_id, link)
+                        } else {
+                            None
+                        };
+                        match mode {
+                            EditMode::Normal => match partner_dest {
                                 Some(mapped) => {
                                     self.relocate_clip_absolute(link, mapped, placed)?;
                                 }
                                 None => {
                                     self.set_clip_start_absolute(link, placed)?;
                                 }
+                            },
+                            EditMode::Insert | EditMode::Overwrite => {
+                                // Resolve space on the partner track with the same edit mode
+                                // so linked A/V pairs never overlap neighbours in Insert/Overwrite.
+                                self.move_clip_one(link, placed, partner_dest)?;
                             }
-                        } else {
-                            self.set_clip_start_absolute(link, placed)?;
                         }
                     }
                 }
@@ -1167,32 +1198,41 @@ impl TimelineEditor {
                 })
             }
             EditCommand::AddTransition { clip_id, duration } => {
-                let (track, idx) = self.timeline.find_clip(clip_id)?;
-                if track.locked {
-                    return Err(TimelineError::TrackLocked);
-                }
-                if idx == 0 {
-                    return Err(TimelineError::NoGap);
-                }
-                let prev = &track.clips[idx - 1];
-                let clip = &track.clips[idx];
-                let prev_dur = prev.duration();
-                let clip_dur = clip.duration();
+                let (prev_start, prev_end, prev_dur, clip_dur, linked) = {
+                    let (track, idx) = self.timeline.find_clip(clip_id)?;
+                    if track.locked {
+                        return Err(TimelineError::TrackLocked);
+                    }
+                    if idx == 0 {
+                        return Err(TimelineError::NoGap);
+                    }
+                    let prev = &track.clips[idx - 1];
+                    let clip = &track.clips[idx];
+                    (
+                        prev.start,
+                        prev.end(),
+                        prev.duration(),
+                        clip.duration(),
+                        clip.linked_clip_id,
+                    )
+                };
                 let overlap = duration
                     .max(0.05)
                     .min(prev_dur * 0.4)
-                    .min(clip_dur * 0.4)
-                    .min((clip.start - prev.start).max(0.05));
+                    .min(clip_dur * 0.4);
                 if overlap < 0.05 {
                     return Err(TimelineError::NoGap);
                 }
-                let new_start = (clip.start - overlap).max(prev.start + 0.05);
-                let actual = clip.start - new_start;
+                // Place `clip` overlapping the tail of `prev` by `overlap` (even if
+                // there was a gap between them before).
+                let new_start = (prev_end - overlap).max(prev_start + 0.05);
+                let actual = (prev_end - new_start).max(0.05);
 
-                // Re-borrow mutably and apply.
+                // Re-borrow mutably and apply (replace any existing Transition filter).
                 let (track, idx) = self.timeline.find_clip_mut(clip_id)?;
                 let clip = &mut track.clips[idx];
                 clip.start = new_start;
+                clip.filters.retain(|f| f.kind != FilterKind::Transition);
                 clip.filters.push(FilterInstance {
                     id: Uuid::new_v4(),
                     kind: FilterKind::Transition,
@@ -1203,9 +1243,36 @@ impl TimelineEditor {
                     }),
                 });
                 Timeline::sort_track(track);
+
+                // Keep linked audio/video partner in sync with the transition shift
+                // when its track is unlocked and has room (or add matching transition).
+                if let Some(link) = linked {
+                    if let Ok((ptrack, pidx)) = self.timeline.find_clip_mut(link) {
+                        if !ptrack.locked {
+                            let partner = &mut ptrack.clips[pidx];
+                            partner.start = new_start;
+                            if pidx > 0 && ptrack.clips[pidx - 1].end() > new_start + 1e-6 {
+                                let p_actual =
+                                    (ptrack.clips[pidx - 1].end() - new_start).max(0.05);
+                                let partner = &mut ptrack.clips[pidx];
+                                partner.filters.retain(|f| f.kind != FilterKind::Transition);
+                                partner.filters.push(FilterInstance {
+                                    id: Uuid::new_v4(),
+                                    kind: FilterKind::Transition,
+                                    enabled: true,
+                                    params: serde_json::json!({
+                                        "kind": "dissolve",
+                                        "duration": (p_actual * 100.0).round() / 100.0
+                                    }),
+                                });
+                            }
+                            Timeline::sort_track(ptrack);
+                        }
+                    }
+                }
                 Ok(EditResult {
                     primary_clip_id: Some(clip_id),
-                    secondary_clip_id: None,
+                    secondary_clip_id: linked,
                 })
             }
             EditCommand::AddFilter {
@@ -1274,7 +1341,24 @@ impl TimelineEditor {
                 let Some(f) = clip.filters.iter_mut().find(|f| f.id == filter_id) else {
                     return Err(TimelineError::ClipNotFound(clip_id));
                 };
+                let was_transition = f.kind == FilterKind::Transition;
                 f.enabled = enabled;
+                if was_transition && !enabled {
+                    let has_other = clip
+                        .filters
+                        .iter()
+                        .any(|x| x.kind == FilterKind::Transition && x.enabled);
+                    if !has_other && idx > 0 {
+                        let prev_end = track.clips[idx - 1].end();
+                        if track.clips[idx].start < prev_end - 1e-6 {
+                            let shift = prev_end - track.clips[idx].start;
+                            for c in &mut track.clips[idx..] {
+                                c.start += shift;
+                            }
+                            Timeline::sort_track(track);
+                        }
+                    }
+                }
                 Ok(EditResult {
                     primary_clip_id: Some(clip_id),
                     secondary_clip_id: None,
@@ -1285,7 +1369,27 @@ impl TimelineEditor {
                 if track.locked {
                     return Err(TimelineError::TrackLocked);
                 }
+                let removed_transition = track.clips[idx]
+                    .filters
+                    .iter()
+                    .any(|f| f.id == filter_id && f.kind == FilterKind::Transition);
                 track.clips[idx].filters.retain(|f| f.id != filter_id);
+                if removed_transition {
+                    let has_other = track.clips[idx]
+                        .filters
+                        .iter()
+                        .any(|x| x.kind == FilterKind::Transition && x.enabled);
+                    if !has_other && idx > 0 {
+                        let prev_end = track.clips[idx - 1].end();
+                        if track.clips[idx].start < prev_end - 1e-6 {
+                            let shift = prev_end - track.clips[idx].start;
+                            for c in &mut track.clips[idx..] {
+                                c.start += shift;
+                            }
+                            Timeline::sort_track(track);
+                        }
+                    }
+                }
                 Ok(EditResult {
                     primary_clip_id: Some(clip_id),
                     secondary_clip_id: None,
@@ -1372,16 +1476,30 @@ impl TimelineEditor {
                             .filter(|t| !t.locked)
                             .map(|t| t.id)
                             .collect();
-                        for tid in ids {
-                            let track = self
-                                .timeline
-                                .tracks
-                                .iter()
-                                .find(|t| t.id == tid)
-                                .ok_or(TimelineError::TrackNotFound(tid))?;
-                            let clamped = Self::clamp_spacer_delta(track, at, delta);
-                            if clamped.abs() > 1e-9 {
-                                self.shift_clips_after(tid, at, clamped)?;
+                        // Use a single uniform clamped delta across all unlocked tracks
+                        // that have clips at/after `at`, so linked A/V pairs stay in sync.
+                        let effective_delta = if delta < 0.0 {
+                            let mut uniform = delta;
+                            for tid in &ids {
+                                if let Some(track) =
+                                    self.timeline.tracks.iter().find(|t| t.id == *tid)
+                                {
+                                    let has_after =
+                                        track.clips.iter().any(|c| c.start >= at - 1e-9);
+                                    if has_after {
+                                        let c = Self::clamp_spacer_delta(track, at, delta);
+                                        // Most restrictive (closest to 0) negative delta.
+                                        uniform = uniform.max(c);
+                                    }
+                                }
+                            }
+                            uniform
+                        } else {
+                            delta
+                        };
+                        if effective_delta.abs() > 1e-9 {
+                            for tid in ids {
+                                self.shift_clips_after(tid, at, effective_delta)?;
                             }
                         }
                     }
@@ -1593,6 +1711,7 @@ impl TimelineEditor {
         match mode {
             EditMode::Normal => {}
             EditMode::Insert => {
+                self.split_clip_spanning(track_id, start)?;
                 self.shift_clips_after(track_id, start, dur)?;
             }
             EditMode::Overwrite => {
@@ -1639,6 +1758,9 @@ impl TimelineEditor {
                 if let Ok((track, idx)) = self.timeline.find_clip_mut(link) {
                     if !track.locked {
                         track.clips.remove(idx);
+                    } else {
+                        // Partner's track is locked so it stays — clear its dangling link.
+                        track.clips[idx].linked_clip_id = None;
                     }
                 }
             }
@@ -1650,6 +1772,26 @@ impl TimelineEditor {
         Ok(())
     }
 
+    /// If a clip on `track_id` strictly spans `at`, split it at `at` so an
+    /// Insert-mode shift opens a clean seam instead of creating an overlap.
+    fn split_clip_spanning(&mut self, track_id: TrackId, at: f64) -> Result<(), TimelineError> {
+        let spanning = self
+            .timeline
+            .tracks
+            .iter()
+            .find(|t| t.id == track_id)
+            .and_then(|t| {
+                t.clips
+                    .iter()
+                    .find(|c| c.start + 1e-6 < at && c.end() - 1e-6 > at)
+                    .map(|c| c.id)
+            });
+        if let Some(cid) = spanning {
+            let _ = self.split_one(cid, at)?;
+        }
+        Ok(())
+    }
+
     fn shift_clips_after(
         &mut self,
         track_id: TrackId,
@@ -1657,6 +1799,9 @@ impl TimelineEditor {
         delta: f64,
     ) -> Result<(), TimelineError> {
         let track = self.timeline.track_mut(track_id)?;
+        if track.locked {
+            return Err(TimelineError::TrackLocked);
+        }
         for clip in &mut track.clips {
             if clip.start >= after - 1e-9 {
                 clip.start = (clip.start + delta).max(0.0);
@@ -1729,10 +1874,11 @@ impl TimelineEditor {
         }
         Timeline::sort_track(track);
         let from = from.max(0.0);
-        // Cursor starts at `from`, but never before the end of clips that finish before `from`.
+        // Cursor starts at `from`, but never before the end of any clip that
+        // starts before `from` (including a clip spanning across `from`).
         let mut cursor = from;
         for clip in track.clips.iter() {
-            if clip.end() <= from + 1e-9 {
+            if clip.start + 1e-9 < from {
                 cursor = cursor.max(clip.end());
             }
         }
@@ -1815,14 +1961,25 @@ impl TimelineEditor {
                     obstacles.extend(track.clips.iter().map(|c| (c.start, c.end())));
                 }
                 if let Some(link) = linked {
-                    if let Ok((partner_track, _)) = self.timeline.find_clip(link) {
-                        obstacles.extend(
-                            partner_track
-                                .clips
-                                .iter()
-                                .filter(|c| c.id != link)
-                                .map(|c| (c.start, c.end())),
-                        );
+                    let partner_dest_id = if !same_track {
+                        self.mapped_partner_track(dest_track_id, link)
+                    } else {
+                        None
+                    };
+                    let partner_track_id =
+                        partner_dest_id.or_else(|| self.timeline.find_clip(link).ok().map(|(t, _)| t.id));
+                    if let Some(ptid) = partner_track_id {
+                        if let Some(partner_track) =
+                            self.timeline.tracks.iter().find(|t| t.id == ptid)
+                        {
+                            obstacles.extend(
+                                partner_track
+                                    .clips
+                                    .iter()
+                                    .filter(|c| c.id != link)
+                                    .map(|c| (c.start, c.end())),
+                            );
+                        }
                     }
                 }
                 self.resolve_non_overlapping_start_for_obstacles(desired, dur, &obstacles)
@@ -1833,11 +1990,13 @@ impl TimelineEditor {
                     if desired > old_start {
                         // Moving right: close old hole, then push at destination.
                         self.shift_clips_after(track_id, old_start + 1e-9, -dur)?;
+                        self.split_clip_spanning(dest_track_id, desired)?;
                         self.shift_clips_after(dest_track_id, desired, dur)?;
                         desired
                     } else {
                         // Moving left: push at destination first, then close old hole
                         // (old hole index shifts by +dur for clips that were after old_start).
+                        self.split_clip_spanning(dest_track_id, desired)?;
                         self.shift_clips_after(dest_track_id, desired, dur)?;
                         self.shift_clips_after(track_id, old_start + dur + 1e-9, -dur)?;
                         desired
@@ -1845,6 +2004,7 @@ impl TimelineEditor {
                 } else {
                     // Cross-track: close the hole on the source, open space on the destination.
                     self.shift_clips_after(track_id, old_start + 1e-9, -dur)?;
+                    self.split_clip_spanning(dest_track_id, desired)?;
                     self.shift_clips_after(dest_track_id, desired, dur)?;
                     desired
                 }
@@ -2291,7 +2451,7 @@ impl TimelineEditor {
         // Right: trim out-point, then shift followers past the old end by duration delta.
         // Left: move start/in to the new edge, then shift this clip + followers so the
         // leading gap closes (clip settles back toward the original start).
-        let (track_id, linked, shift_after, shift_delta) = {
+        let (track_id, linked, shift_from_idx, shift_after, shift_delta) = {
             let (track, idx) = self.timeline.find_clip_mut(clip_id)?;
             if track.locked {
                 return Err(TimelineError::TrackLocked);
@@ -2318,7 +2478,7 @@ impl TimelineEditor {
                     if clip.reverse {
                         // Playback head is out_point. Shortening the tail
                         // raises in_point and leaves out_point put.
-                        let new_in = clip.out_point - media_span;
+                        let new_in = (clip.out_point - media_span).max(0.0);
                         if new_in >= clip.out_point {
                             return Err(TimelineError::InvalidRange {
                                 in_point: new_in,
@@ -2330,7 +2490,9 @@ impl TimelineEditor {
                         clip.out_point = clip.in_point + media_span;
                     }
                     let duration_delta = clip.duration() - old_dur;
-                    (track_id, linked, old_end, duration_delta)
+                    // Shift all clips after `idx` (including any transition-overlapped follower
+                    // whose start < old_end).
+                    (track_id, linked, Some(idx + 1), old_end, duration_delta)
                 }
                 TrimEdge::Left => {
                     let mut new_start = new_edge_time.max(0.0);
@@ -2362,7 +2524,7 @@ impl TimelineEditor {
                         clip.in_point = new_in;
                     }
                     let settle = old_start - new_start;
-                    (track_id, linked, new_start, settle)
+                    (track_id, linked, None, new_start, settle)
                 }
             }
         };
@@ -2372,7 +2534,18 @@ impl TimelineEditor {
             track.clips[idx].clamp_fades();
         }
 
-        self.shift_clips_after(track_id, shift_after, shift_delta)?;
+        if let Some(from_idx) = shift_from_idx {
+            if shift_delta.abs() > 1e-9 {
+                let track = self.timeline.track_mut(track_id)?;
+                for c in track.clips.iter_mut().skip(from_idx) {
+                    c.start = (c.start + shift_delta).max(0.0);
+                }
+                Timeline::sort_track(track);
+            }
+        } else {
+            self.shift_clips_after(track_id, shift_after, shift_delta)?;
+        }
+        self.clamp_transitions_on_track(track_id);
         Ok(linked)
     }
 
@@ -2516,7 +2689,7 @@ impl TimelineEditor {
 
     fn zone_bounds(&self) -> Option<(f64, f64)> {
         match (self.timeline.zone_in, self.timeline.zone_out) {
-            (Some(a), Some(b)) if b > a => Some((a, b)),
+            (Some(a), Some(b)) if (b - a).abs() > 1e-6 => Some((a.min(b), a.max(b))),
             _ => None,
         }
     }
@@ -2612,7 +2785,11 @@ impl TimelineEditor {
             fade_out: left.fade_out.min(right_dur),
             reverse: left.reverse,
             speed: left.speed,
-            filters: left.filters,
+            filters: left
+                .filters
+                .into_iter()
+                .filter(|f| f.kind != FilterKind::Transition)
+                .collect(),
         };
         let right_id = right.id;
         let linked = left.linked_clip_id;
@@ -2649,13 +2826,6 @@ impl TimelineEditor {
         self.timeline = next;
         Ok(())
     }
-
-    fn push_undo(&mut self) {
-        self.undo.push_back(self.timeline.clone());
-        while self.undo.len() > self.max_history {
-            self.undo.pop_front();
-        }
-    }
 }
 
 impl Timeline {
@@ -2684,7 +2854,7 @@ impl Timeline {
                     issues.push(format!("clip {name}: non-finite timing"));
                     continue;
                 }
-                if clip.out_point <= clip.in_point {
+                if clip.in_point < 0.0 || clip.out_point <= clip.in_point {
                     issues.push(format!(
                         "clip {name}: invalid range in={} out={}",
                         clip.in_point, clip.out_point

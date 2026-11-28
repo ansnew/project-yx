@@ -135,7 +135,15 @@ export function loadOverviewPeaks(
       }
       overviewCache.set(src, { peaks: bins, duration: decoded.duration });
       return { peaks: bins, duration: decoded.duration };
-    } catch {
+    } catch (err) {
+      // Never permanently blacklist a file when a background job was simply
+      // cancelled/aborted (e.g. viewport scroll or zoom change).
+      if (
+        opts.signal?.aborted ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        return null;
+      }
       // Unsupported container/codec for Web Audio — leave waveform blank
       // rather than retrying forever.
       overviewFailed.add(src);
@@ -236,15 +244,17 @@ export async function loadWaveformPeaks(
     decoded = await ctx.decodeAudioData(buf);
     if (signal?.aborted) return null;
     decodedCache.set(src, decoded);
-    // Keep the cache bounded (decoded PCM is large).
+    // Keep both caches bounded (decoded PCM is large).
     if (decodedCache.size > 24) {
       const oldest = decodedCache.keys().next().value;
       if (oldest !== undefined) {
         decodedCache.delete(oldest);
-        for (const k of [...cache.keys()]) {
-          if (k.startsWith(oldest.split("|")[0] + "|")) cache.delete(k);
-        }
       }
+    }
+    while (cache.size > 32) {
+      const oldestSlice = cache.keys().next().value;
+      if (oldestSlice === undefined) break;
+      cache.delete(oldestSlice);
     }
   }
 

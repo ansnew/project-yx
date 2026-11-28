@@ -303,11 +303,16 @@ function ClipBlockImpl({
       const dt = dx / view.pxPerSec;
 
       if (resolved === "slip") {
-        slipDelta = dt * originSpeed;
+        const minSlip = -originIn;
+        const maxSlip =
+          maxMediaDuration != null
+            ? Math.max(minSlip, maxMediaDuration - originOut)
+            : Infinity;
+        slipDelta = Math.max(minSlip, Math.min(maxSlip, dt * originSpeed));
         latest = {
           start: originStart,
-          in_point: Math.max(0, originIn + slipDelta),
-          out_point: Math.max(0.05, originOut + slipDelta),
+          in_point: originIn + slipDelta,
+          out_point: originOut + slipDelta,
           fade_in: originFadeIn,
           fade_out: originFadeOut,
         };
@@ -383,7 +388,7 @@ function ClipBlockImpl({
 
       if (resolved === "trim-left") {
         let minStart = 0;
-        if (dragObstacles.length > 0) {
+        if (tool !== "ripple" && dragObstacles.length > 0) {
           for (const o of dragObstacles) {
             const oEnd = o.start + o.duration;
             if (oEnd <= originStart + 0.001) {
@@ -417,7 +422,7 @@ function ClipBlockImpl({
       }
 
       let maxEnd = Infinity;
-      if (dragObstacles.length > 0) {
+      if (tool !== "ripple" && dragObstacles.length > 0) {
         for (const o of dragObstacles) {
           if (o.start >= originStart + originDur - 0.001) {
             maxEnd = Math.min(maxEnd, o.start);

@@ -350,12 +350,12 @@ export function ProjectBin({
               );
               })}
           </div>
-          {effects.every(
-            (f) =>
-              effectSearch.trim() !== "" &&
-              !f.label.toLowerCase().includes(effectSearch.trim().toLowerCase()) &&
-              !effectShortLabel(f.id).toLowerCase().includes(effectSearch.trim().toLowerCase()),
-          ) && <p className="empty-hint">No effects match “{effectSearch}”.</p>}
+          {effectSearch.trim() !== "" &&
+            effects.every(
+              (f) =>
+                !f.label.toLowerCase().includes(effectSearch.trim().toLowerCase()) &&
+                !effectShortLabel(f.id).toLowerCase().includes(effectSearch.trim().toLowerCase()),
+            ) && <p className="empty-hint">No effects match “{effectSearch}”.</p>}
           {selectedClipSummary && (
             <p className="bin-clip-hint">Target: {selectedClipSummary}</p>
           )}

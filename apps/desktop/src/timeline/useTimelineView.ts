@@ -61,12 +61,13 @@ export function useTimelineView(durationSec: number) {
     (viewportWidth: number) => {
       if (durationSec <= 0) return;
       const firstFit = lastFitDuration.current === 0;
-      const grew = lastFitDuration.current > 0 && durationSec >= lastFitDuration.current + 1.0;
-      if (firstFit || grew) {
+      if (firstFit) {
         zoomFit(viewportWidth);
         return;
       }
-      if (!userZoomedRef.current && durationSec * pxPerSec > viewportWidth * 1.05) {
+      if (userZoomedRef.current) return;
+      const grew = durationSec >= lastFitDuration.current + 1.0;
+      if (grew || durationSec * pxPerSec > viewportWidth * 1.05) {
         zoomFit(viewportWidth);
       }
     },

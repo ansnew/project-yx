@@ -405,6 +405,7 @@ export function TimelinePanel({
         if (okMsg) onStatus(okMsg);
         return next;
       } catch (e) {
+        if (!isCurrent(seq)) return null;
         const msg = String(e);
         if (/no gap/i.test(msg)) onStatus("No gap at that position");
         else onStatus(msg);
@@ -504,13 +505,12 @@ export function TimelinePanel({
                 : `Moved to ${formatTime(action.newStart)}`,
             );
           } catch (e) {
+            if (!isCurrent(seq)) return;
             onStatus(String(e));
             // Roll back the optimistic update — the engine refused the move,
             // so the clip must not keep sitting at the dropped position.
             const engineTl = lastEngineTimeline();
             if (engineTl) onTimeline(engineTl);
-          } finally {
-            setDragPreview(null);
           }
           return;
         }
@@ -617,7 +617,7 @@ export function TimelinePanel({
     ro.observe(el);
     return () => ro.disconnect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [duration, view.zoomFit, view.hasUserZoomed]);
+  }, [view.zoomFit, view.hasUserZoomed]);
 
   function doZoomFit() {
     const el = scrollerRef.current;
@@ -698,7 +698,7 @@ export function TimelinePanel({
       }
 
       // 3. Precision interval quantization (exact frame / hundredth / ms)
-      const FPS = 30;
+      const FPS = timelineRef.current?.frame_rate || 30;
       const frameDur = 1 / FPS;
       let qStep = frameDur;
       if (v.pxPerSec >= 200) {
@@ -970,16 +970,17 @@ export function TimelinePanel({
 
   async function setZoneAt(which: "in" | "out", time: number) {
     onSeek(time);
+    const cur = timelineRef.current;
     if (which === "in") {
       await run(
         "set_zone",
-        { zoneIn: time, zoneOut: timeline.zone_out },
+        { zoneIn: time, zoneOut: cur?.zone_out ?? null },
         `Zone in ${formatTime(time)}`,
       );
     } else {
       await run(
         "set_zone",
-        { zoneIn: timeline.zone_in, zoneOut: time },
+        { zoneIn: cur?.zone_in ?? null, zoneOut: time },
         `Zone out ${formatTime(time)}`,
       );
     }
@@ -1154,20 +1155,29 @@ export function TimelinePanel({
         }}
         onSplitAtPlayhead={() => {
           const ph = playheadRef.current;
-          const clip =
+          const selectedTrack = selectedClip
+            ? timeline.tracks.find((t) =>
+                t.clips.some((c) => c.id === selectedClip.id),
+              )
+            : null;
+          const selectedUsable =
             selectedClip &&
+            selectedTrack &&
+            !selectedTrack.locked &&
+            !selectedTrack.hidden &&
             ph > selectedClip.start &&
-            ph < selectedClip.start + clipTimelineDuration(selectedClip)
-              ? selectedClip
-              : timeline.tracks
-                  .flatMap((t) => t.clips.map((c) => ({ track: t, clip: c })))
-                  .find(({ track, clip: c }) => {
-                    if (track.locked) return false;
-                    const end = c.start + clipTimelineDuration(c);
-                    return ph > c.start && ph < end;
-                  })?.clip;
+            ph < selectedClip.start + clipTimelineDuration(selectedClip);
+          const clip = selectedUsable
+            ? selectedClip
+            : timeline.tracks
+                .flatMap((t) => t.clips.map((c) => ({ track: t, clip: c })))
+                .find(({ track, clip: c }) => {
+                  if (track.locked || track.hidden) return false;
+                  const end = c.start + clipTimelineDuration(c);
+                  return ph > c.start && ph < end;
+                })?.clip;
           if (!clip) {
-            onStatus("Playhead must be inside a clip");
+            onStatus("Playhead must be inside an unlocked clip");
             return;
           }
           void run(
@@ -1194,7 +1204,9 @@ export function TimelinePanel({
         onRedo={onRedo}
         onZoomIn={() => {
           view.zoomIn();
-          onStatus(`Zoom ${view.pxPerSec.toFixed(1)} px/s`);
+          onStatus(
+            `Zoom ${Math.min(view.maxPxPerSec, view.pxPerSec * 1.25).toFixed(1)} px/s`,
+          );
         }}
         onZoomOut={() => {
           view.zoomOut();
@@ -1669,6 +1681,13 @@ export function TimelinePanel({
           }}
           onAdvancedAudio={onAdvancedAudio}
           onAdvancedVideo={onAdvancedVideo}
+          onAddTransition={(clipId, duration) => {
+            void run(
+              "add_transition",
+              { clipId, duration },
+              `Cross dissolve (${duration.toFixed(1)}s) added`,
+            );
+          }}
           onClearTimeline={onClearTimeline}
           onClearTrack={onClearTrack}
         />
