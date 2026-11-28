@@ -19,7 +19,7 @@ jobs:
             args: --bundles nsis
           - platform: macos-latest
             args: --bundles dmg
-          - platform: ubuntu-22.04
+          - platform: ubuntu-24.04
             args: --bundles appimage,deb
 
     runs-on: ${{ matrix.platform }}
@@ -42,7 +42,7 @@ jobs:
           workspaces: ". -> target"
 
       - name: Install Linux dependencies
-        if: matrix.platform == 'ubuntu-22.04'
+        if: matrix.platform == 'ubuntu-24.04'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -78,7 +78,7 @@ jobs:
           Get-ChildItem $binDir
 
       - name: Stage static FFmpeg & FFprobe (Linux)
-        if: matrix.platform == 'ubuntu-22.04'
+        if: matrix.platform == 'ubuntu-24.04'
         run: |
           mkdir -p apps/desktop/src-tauri/bin
           curl -fSL "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz" -o /tmp/ffmpeg-linux64.tar.xz
